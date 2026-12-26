@@ -1,0 +1,21 @@
+[package]
+name = "liveband-pdf-reader"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[dependencies]
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+poppler = { package = "poppler-rs", version = "0.26" }
+
+[dev-dependencies]
+# Nur für Tests: erzeugt kleine PDFs zum Rendern.
+cairo-rs = { version = "0.22", features = ["pdf"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

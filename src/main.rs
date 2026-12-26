@@ -1,0 +1,67 @@
+mod navigation;
+mod page_cache;
+mod renderer;
+mod score_view;
+mod window;
+
+use std::cell::{Cell, RefCell};
+use std::ops::ControlFlow;
+use std::rc::Rc;
+
+use adw::prelude::*;
+use gtk::{gio, glib};
+
+use window::Window;
+
+const APP_ID: &str = "io.github.chlain1.LivebandPdfReader";
+
+fn main() -> glib::ExitCode {
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
+    app.add_main_option(
+        "dev",
+        glib::Char::from(0),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        "Entwicklungsmodus: Fenster statt Vollbild, Zeiten auf der Konsole",
+        None,
+    );
+
+    let dev = Rc::new(Cell::new(false));
+    app.connect_handle_local_options({
+        let dev = dev.clone();
+        move |app, options| {
+            if options.contains("dev") {
+                dev.set(true);
+                // Darf neben einer normal gestarteten App laufen.
+                app.set_flags(app.flags() | gio::ApplicationFlags::NON_UNIQUE);
+            }
+            ControlFlow::Continue(())
+        }
+    });
+
+    let window = Rc::new(RefCell::new(None::<Rc<Window>>));
+    let show = move |app: &adw::Application| {
+        let window = window
+            .borrow_mut()
+            .get_or_insert_with(|| Window::new(app, dev.get()))
+            .clone();
+        window.present();
+        window
+    };
+    app.connect_activate({
+        let show = show.clone();
+        move |app| {
+            show(app);
+        }
+    });
+    app.connect_open(move |app, files, _| {
+        let window = show(app);
+        if let Some(path) = files.first().and_then(|file| file.path()) {
+            window.open(&path);
+        }
+    });
+    app.run()
+}
