@@ -6,15 +6,13 @@ use std::time::Instant;
 
 use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
-use crate::navigation::Navigation;
+use crate::navigation::{Navigation, Position};
 use crate::page_cache::PageCache;
 use crate::renderer::{Event, PageImage, PageKey, Renderer, Viewport};
 
 /// Meldungen an das Fenster.
 pub enum Notice {
-    Opened,
     PageChanged,
-    OpenFailed(String),
     RenderFailed(String),
 }
 
@@ -23,9 +21,9 @@ type Listener = Box<dyn Fn(Notice)>;
 #[derive(Default)]
 pub struct Inner {
     renderer: RefCell<Option<Renderer>>,
-    /// Zählt Dokumente, damit späte Meldungen eines alten nicht stören.
+    /// Zählt Öffnungen, damit späte Meldungen der vorigen nicht stören.
     generation: Cell<u64>,
-    navigation: Cell<Navigation>,
+    navigation: RefCell<Navigation>,
     cache: RefCell<PageCache<gdk::Texture>>,
     /// Was gerade zu sehen ist. Bleibt stehen, bis die neue Seite fertig ist.
     shown: RefCell<Option<gdk::Texture>>,
@@ -114,14 +112,15 @@ impl ScoreView {
     }
 
     pub fn navigation(&self) -> Navigation {
-        self.imp().navigation.get()
+        self.imp().navigation.borrow().clone()
     }
 
-    pub fn open(&self, path: PathBuf) {
+    /// Zeigt die Songs ab der Position in `navigation`.
+    pub fn open(&self, songs: Vec<PathBuf>, navigation: Navigation) {
         self.close();
         let generation = self.imp().generation.get();
         let view = glib::SendWeakRef::from(self.downgrade());
-        let renderer = Renderer::open(path, move |event| {
+        let renderer = Renderer::new(songs, move |event| {
             let view = view.clone();
             glib::MainContext::default().invoke(move || {
                 if let Some(view) = view.upgrade()
@@ -132,35 +131,48 @@ impl ScoreView {
             });
         });
         self.imp().renderer.replace(Some(renderer));
+        self.imp().navigation.replace(navigation);
+        self.refresh();
+        self.emit(Notice::PageChanged);
     }
 
-    /// Schließt das Dokument und gibt alle Seiten frei.
+    /// Schließt alles und gibt die Seiten frei.
     pub fn close(&self) {
         let imp = self.imp();
         imp.generation.set(imp.generation.get() + 1);
         imp.renderer.replace(None);
-        imp.navigation.set(Navigation::default());
+        imp.navigation.replace(Navigation::default());
         imp.cache.borrow_mut().clear();
         imp.shown.replace(None);
         self.queue_draw();
     }
 
     pub fn forward(&self) -> bool {
-        self.turn(Navigation::forward)
+        self.turn(Navigation::upcoming)
     }
 
     pub fn back(&self) -> bool {
-        self.turn(Navigation::back)
+        self.turn(Navigation::preceding)
     }
 
-    fn turn(&self, step: impl Fn(&mut Navigation) -> bool) -> bool {
+    pub fn next_song(&self) -> bool {
+        self.turn(Navigation::next_song)
+    }
+
+    pub fn previous_song(&self) -> bool {
+        self.turn(Navigation::previous_song)
+    }
+
+    fn turn(&self, target: impl Fn(&Navigation) -> Option<Position>) -> bool {
         let imp = self.imp();
-        let mut navigation = imp.navigation.get();
-        if !step(&mut navigation) {
-            return false;
+        {
+            let mut navigation = imp.navigation.borrow_mut();
+            let target = target(&navigation);
+            if !navigation.go(target) {
+                return false;
+            }
         }
         imp.turned_at.set(Some(Instant::now()));
-        imp.navigation.set(navigation);
         self.refresh();
         self.emit(Notice::PageChanged);
         true
@@ -169,20 +181,12 @@ impl ScoreView {
     fn handle(&self, event: Event) {
         let imp = self.imp();
         match event {
-            Event::Opened { pages } => {
-                imp.navigation.set(Navigation::new(pages));
-                self.refresh();
-                self.emit(Notice::Opened);
-            }
-            Event::OpenFailed(message) => {
-                self.close();
-                self.emit(Notice::OpenFailed(message));
-            }
             Event::Rendered { key, image, took } => {
                 if imp.log.get() {
                     eprintln!(
-                        "Seite {}: {}×{} in {:.1} ms gerendert",
-                        key.page + 1,
+                        "Song {}, Seite {}: {}×{} in {:.1} ms gerendert",
+                        key.position.song + 1,
+                        key.position.page + 1,
                         image.width,
                         image.height,
                         took.as_secs_f64() * 1000.0
@@ -194,13 +198,13 @@ impl ScoreView {
                 }
             }
             Event::RenderFailed { key, message } => {
-                if Some(key.page) == self.navigation().current() {
+                if Some(key.position) == self.navigation().current() {
                     // Lieber leer als eine falsche Seite.
                     imp.shown.replace(None);
                     self.queue_draw();
                     self.emit(Notice::RenderFailed(format!(
                         "Seite {} lässt sich nicht anzeigen: {message}",
-                        key.page + 1
+                        key.position.page + 1
                     )));
                 }
             }
@@ -218,7 +222,7 @@ impl ScoreView {
             .current()
             .into_iter()
             .chain(navigation.upcoming())
-            .map(|page| PageKey { page, viewport })
+            .map(|position| PageKey { position, viewport })
             .collect()
     }
 
@@ -245,7 +249,7 @@ impl ScoreView {
         let current = self
             .navigation()
             .current()
-            .and_then(|page| imp.cache.borrow().get(page).cloned());
+            .and_then(|position| imp.cache.borrow().get(position).cloned());
         let Some(current) = current else {
             return;
         };

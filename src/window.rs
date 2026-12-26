@@ -1,15 +1,19 @@
-//! Hauptfenster: Startseite und Notenansicht.
+//! Hauptfenster: Bibliothek und Notenansicht.
 
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
+use crate::library::Library;
+use crate::library_view::{LibraryView, TOUCH, Track, icon_button, show_toast};
+use crate::navigation::Navigation;
+use crate::renderer;
 use crate::score_view::{Notice, ScoreView};
 
-const START: &str = "start";
+const LIBRARY: &str = "library";
 const SCORE: &str = "score";
 
 pub struct Window {
@@ -18,7 +22,12 @@ pub struct Window {
     stack: gtk::Stack,
     bars: adw::ToolbarView,
     title: adw::WindowTitle,
+    songs: gtk::CenterBox,
+    previous: gtk::Button,
+    next: gtk::Button,
     view: ScoreView,
+    titles: RefCell<Vec<String>>,
+    library: RefCell<Option<Rc<LibraryView>>>,
     /// Im Entwicklungsmodus bleibt das Fenster ein Fenster.
     dev: bool,
 }
@@ -27,47 +36,36 @@ impl Window {
     pub fn new(app: &adw::Application, dev: bool) -> Rc<Self> {
         let view = ScoreView::new(dev);
         let title = adw::WindowTitle::new("", "");
-
-        let back = gtk::Button::builder()
-            .icon_name("go-previous-symbolic")
-            .tooltip_text("Noten schließen")
-            .width_request(44)
-            .height_request(44)
-            .build();
+        let close = icon_button("go-previous-symbolic", "Noten schließen");
         let header = adw::HeaderBar::builder().title_widget(&title).build();
-        header.pack_start(&back);
+        header.pack_start(&close);
 
-        // Die Leiste liegt über den Noten, damit die Seite nie springt.
+        let previous = song_button("Voriger Song");
+        let next = song_button("Nächster Song");
+        let songs = gtk::CenterBox::builder()
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(6)
+            .margin_end(6)
+            .start_widget(&previous)
+            .end_widget(&next)
+            .build();
+
+        // Die Leisten liegen über den Noten, damit die Seite nie springt.
         let bars = adw::ToolbarView::builder()
             .content(&view)
             .extend_content_to_top_edge(true)
+            .extend_content_to_bottom_edge(true)
             .top_bar_style(adw::ToolbarStyle::Raised)
+            .bottom_bar_style(adw::ToolbarStyle::Raised)
             .build();
         bars.add_top_bar(&header);
-
-        let open = gtk::Button::builder()
-            .label("PDF öffnen")
-            .height_request(44)
-            .halign(gtk::Align::Center)
-            .css_classes(["pill", "suggested-action"])
-            .build();
-        let start = adw::ToolbarView::builder()
-            .content(
-                &adw::StatusPage::builder()
-                    .icon_name("document-open-symbolic")
-                    .title("Keine Noten geöffnet")
-                    .child(&open)
-                    .build(),
-            )
-            .build();
-        start.add_top_bar(&adw::HeaderBar::new());
+        bars.add_bottom_bar(&songs);
 
         let stack = gtk::Stack::new();
-        stack.add_named(&start, Some(START));
         stack.add_named(&bars, Some(SCORE));
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&stack));
-
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("Noten")
@@ -82,92 +80,189 @@ impl Window {
             stack,
             bars,
             title,
+            songs,
+            previous,
+            next,
             view,
+            titles: RefCell::default(),
+            library: RefCell::default(),
             dev,
         });
+        this.add_library();
 
-        open.connect_clicked(glib::clone!(
-            #[weak]
-            this,
-            move |_| this.choose_file()
-        ));
-        back.connect_clicked(glib::clone!(
+        close.connect_clicked(glib::clone!(
             #[weak]
             this,
             move |_| this.close_score()
         ));
+        this.previous.connect_clicked(glib::clone!(
+            #[weak]
+            this,
+            move |_| {
+                this.view.previous_song();
+            }
+        ));
+        this.next.connect_clicked(glib::clone!(
+            #[weak]
+            this,
+            move |_| {
+                this.view.next_song();
+            }
+        ));
         this.view.set_listener(glib::clone!(
             #[weak]
             this,
-            move |notice| this.handle(notice)
+            move |notice| match notice {
+                Notice::PageChanged => this.update_position(),
+                Notice::RenderFailed(message) => show_toast(&this.toasts, &message),
+            }
         ));
         this.add_tap();
         this.add_keys();
         this
     }
 
+    fn add_library(self: &Rc<Self>) {
+        let data = glib::user_data_dir().join(env!("CARGO_PKG_NAME"));
+        match Library::open(&data) {
+            Ok(library) => {
+                let view = LibraryView::new(
+                    library,
+                    &self.toasts,
+                    Box::new(glib::clone!(
+                        #[weak(rename_to = this)]
+                        self,
+                        move |tracks, start| this.play(tracks, start)
+                    )),
+                );
+                self.stack.add_named(view.widget(), Some(LIBRARY));
+                self.library.replace(Some(view));
+            }
+            Err(message) => {
+                let error = adw::ToolbarView::builder()
+                    .content(
+                        &adw::StatusPage::builder()
+                            .icon_name("dialog-error-symbolic")
+                            .title("Bibliothek lässt sich nicht öffnen")
+                            .description(glib::markup_escape_text(&message))
+                            .build(),
+                    )
+                    .build();
+                error.add_top_bar(&adw::HeaderBar::new());
+                self.stack.add_named(&error, Some(LIBRARY));
+            }
+        }
+        self.stack.set_visible_child_name(LIBRARY);
+    }
+
     pub fn present(&self) {
         self.window.present();
     }
 
-    pub fn open(&self, path: &Path) {
-        let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        self.title.set_title(&name);
-        self.title.set_subtitle("");
-        self.view.open(path.to_owned());
+    /// Zeigt eine einzelne Datei, ohne sie zu importieren.
+    pub fn open_file(self: &Rc<Self>, path: &Path) {
+        let path: PathBuf = path.to_owned();
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            async move {
+                let file = path.clone();
+                let pages = gio::spawn_blocking(move || renderer::page_count(&file))
+                    .await
+                    .unwrap_or_else(|_| Err("Unerwarteter Fehler".into()));
+                match pages {
+                    Ok(pages) => {
+                        let title = path.file_stem().unwrap_or_default().to_string_lossy();
+                        let track = Track {
+                            title: title.into_owned(),
+                            path,
+                            pages,
+                        };
+                        this.play(vec![track], 0);
+                    }
+                    Err(message) => show_toast(
+                        &this.toasts,
+                        &format!("PDF lässt sich nicht öffnen: {message}"),
+                    ),
+                }
+            }
+        ));
+    }
+
+    fn play(&self, tracks: Vec<Track>, start: usize) {
+        let navigation = Navigation::new(tracks.iter().map(|track| track.pages).collect(), start);
+        if navigation.current().is_none() {
+            return;
+        }
+        self.songs.set_visible(tracks.len() > 1);
+        let (titles, paths) = tracks
+            .into_iter()
+            .map(|track| (track.title, track.path))
+            .unzip();
+        self.titles.replace(titles);
+        self.view.open(paths, navigation);
+        self.show_bars(true);
+        self.stack.set_visible_child_name(SCORE);
+        if !self.dev {
+            self.window.fullscreen();
+        }
     }
 
     fn close_score(&self) {
         self.view.close();
-        self.stack.set_visible_child_name(START);
+        self.stack.set_visible_child_name(LIBRARY);
         if !self.dev {
             self.window.unfullscreen();
         }
     }
 
-    fn handle(&self, notice: Notice) {
-        match notice {
-            Notice::Opened => {
-                self.update_position();
-                self.bars.set_reveal_top_bars(true);
-                self.stack.set_visible_child_name(SCORE);
-                if !self.dev {
-                    self.window.fullscreen();
-                }
-            }
-            Notice::PageChanged => {
-                self.update_position();
-                self.bars.set_reveal_top_bars(false);
-            }
-            Notice::OpenFailed(message) => {
-                self.close_score();
-                self.toast(&format!("PDF lässt sich nicht öffnen: {message}"));
-            }
-            Notice::RenderFailed(message) => self.toast(&message),
-        }
+    fn show_bars(&self, show: bool) {
+        self.bars.set_reveal_top_bars(show);
+        self.bars.set_reveal_bottom_bars(show);
     }
 
     fn update_position(&self) {
         let navigation = self.view.navigation();
-        if let Some(current) = navigation.current() {
-            self.title
-                .set_subtitle(&format!("Seite {} von {}", current + 1, navigation.count()));
+        let Some(at) = navigation.current() else {
+            return;
+        };
+        let titles = self.titles.borrow();
+        let page = format!("Seite {} von {}", at.page + 1, navigation.page_count());
+        self.title.set_title(&titles[at.song]);
+        self.title.set_subtitle(&if titles.len() > 1 {
+            format!("Song {} von {} · {page}", at.song + 1, titles.len())
+        } else {
+            page
+        });
+        for (button, arrow_first, target) in [
+            (&self.previous, true, navigation.previous_song()),
+            (&self.next, false, navigation.next_song()),
+        ] {
+            button.set_visible(target.is_some());
+            if let Some(target) = target {
+                let title = &titles[target.song];
+                button.set_label(&if arrow_first {
+                    format!("‹  {title}")
+                } else {
+                    format!("{title}  ›")
+                });
+                // `set_label` legt die Beschriftung neu an.
+                if let Some(label) = button.child().and_downcast::<gtk::Label>() {
+                    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                    label.set_max_width_chars(24);
+                }
+            }
         }
     }
 
-    fn toast(&self, message: &str) {
-        let toast = adw::Toast::new(message);
-        toast.set_use_markup(false);
-        self.toasts.add_toast(toast);
-    }
-
-    /// Tippen auf die Noten blendet die Leiste ein und aus.
-    fn add_tap(&self) {
+    /// Tippen auf die Noten blendet die Leisten ein und aus.
+    fn add_tap(self: &Rc<Self>) {
         let tap = gtk::GestureClick::new();
-        let bars = self.bars.clone();
-        tap.connect_released(move |_, _, _, _| {
-            bars.set_reveal_top_bars(!bars.reveals_top_bars());
-        });
+        tap.connect_released(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_, _, _, _| this.show_bars(!this.bars.reveals_top_bars())
+        ));
         self.view.add_controller(tap);
     }
 
@@ -192,14 +287,18 @@ impl Window {
                     gdk::Key::Left | gdk::Key::Page_Up => false,
                     _ => return glib::Propagation::Proceed,
                 };
+                // In der Bibliothek gehören die Tasten den Listen und Textfeldern.
                 if this.view.navigation().current().is_none() {
                     return glib::Propagation::Proceed;
                 }
                 if held.replace(Some(key)) != Some(key) {
-                    if forward {
-                        this.view.forward();
+                    let turned = if forward {
+                        this.view.forward()
                     } else {
-                        this.view.back();
+                        this.view.back()
+                    };
+                    if turned {
+                        this.show_bars(false);
                     }
                 }
                 glib::Propagation::Stop
@@ -220,32 +319,12 @@ impl Window {
         });
         self.window.add_controller(keys);
     }
+}
 
-    fn choose_file(self: &Rc<Self>) {
-        let filter = gtk::FileFilter::new();
-        filter.set_name(Some("PDF-Dateien"));
-        filter.add_mime_type("application/pdf");
-        let dialog = gtk::FileDialog::builder()
-            .title("PDF öffnen")
-            .default_filter(&filter)
-            .build();
-        dialog.open(
-            Some(&self.window),
-            gio::Cancellable::NONE,
-            glib::clone!(
-                #[weak(rename_to = this)]
-                self,
-                move |result| match result {
-                    Ok(file) => match file.path() {
-                        Some(path) => this.open(&path),
-                        None => this.toast("Nur lokale Dateien lassen sich öffnen"),
-                    },
-                    Err(error)
-                        if error.matches(gtk::DialogError::Dismissed)
-                            || error.matches(gtk::DialogError::Cancelled) => {}
-                    Err(error) => this.toast(error.message()),
-                }
-            ),
-        );
-    }
+fn song_button(tooltip: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .tooltip_text(tooltip)
+        .height_request(TOUCH)
+        .css_classes(["flat"])
+        .build()
 }

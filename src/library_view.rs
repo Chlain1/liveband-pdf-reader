@@ -1,0 +1,623 @@
+//! Oberfläche der Bibliothek: Songs, Setlists und Inhalt einer Setlist.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use adw::prelude::*;
+use gtk::{gio, glib};
+
+use crate::library::{self, Direction, Library, Song};
+
+const SONGS: &str = "songs";
+const SETLISTS: &str = "setlists";
+/// Kleinstes Maß für Touch-Ziele.
+pub const TOUCH: i32 = 44;
+
+/// Ein Song, wie ihn die Notenansicht braucht.
+pub struct Track {
+    pub title: String,
+    pub path: PathBuf,
+    pub pages: usize,
+}
+
+type Play = Box<dyn Fn(Vec<Track>, usize)>;
+
+pub struct LibraryView {
+    library: RefCell<Library>,
+    navigation: adw::NavigationView,
+    toasts: adw::ToastOverlay,
+    songs: SongList,
+    setlists: gtk::ListBox,
+    setlist_stack: gtk::Stack,
+    song_stack: gtk::Stack,
+    play: Play,
+}
+
+impl LibraryView {
+    /// `play` öffnet die Songs in der Notenansicht, beginnend beim Index.
+    pub fn new(library: Library, toasts: &adw::ToastOverlay, play: Play) -> Rc<Self> {
+        let songs = SongList::new();
+        let song_stack = with_placeholder(
+            &songs.widget,
+            "Noch keine Songs",
+            "Mit dem Plus oben links importierst du PDFs.",
+        );
+        let setlists = boxed_list();
+        let setlist_stack = with_placeholder(
+            &column(&[setlists.upcast_ref()]),
+            "Noch keine Setlists",
+            "Mit dem Plus oben links legst du eine an.",
+        );
+
+        let pages = adw::ViewStack::new();
+        pages.add_titled_with_icon(
+            &song_stack,
+            Some(SONGS),
+            "Songs",
+            "audio-x-generic-symbolic",
+        );
+        pages.add_titled_with_icon(
+            &setlist_stack,
+            Some(SETLISTS),
+            "Setlists",
+            "view-list-symbolic",
+        );
+        let header = adw::HeaderBar::builder()
+            .title_widget(
+                &adw::ViewSwitcher::builder()
+                    .stack(&pages)
+                    .policy(adw::ViewSwitcherPolicy::Wide)
+                    .build(),
+            )
+            .build();
+        let add = icon_button("list-add-symbolic", "PDFs importieren");
+        header.pack_start(&add);
+        pages.connect_visible_child_name_notify(glib::clone!(
+            #[weak]
+            add,
+            move |pages| {
+                let on_setlists = pages.visible_child_name().as_deref() == Some(SETLISTS);
+                add.set_tooltip_text(Some(if on_setlists {
+                    "Setlist anlegen"
+                } else {
+                    "PDFs importieren"
+                }));
+            }
+        ));
+
+        let start = adw::ToolbarView::builder().content(&pages).build();
+        start.add_top_bar(&header);
+        let navigation = adw::NavigationView::new();
+        navigation.add(&adw::NavigationPage::new(&start, "Bibliothek"));
+
+        let this = Rc::new(Self {
+            library: RefCell::new(library),
+            navigation,
+            toasts: toasts.clone(),
+            songs,
+            setlists,
+            setlist_stack,
+            song_stack,
+            play,
+        });
+        add.connect_clicked(glib::clone!(
+            #[weak]
+            this,
+            move |_| if pages.visible_child_name().as_deref() == Some(SETLISTS) {
+                this.ask_new_setlist();
+            } else {
+                this.choose_files();
+            }
+        ));
+        // Anzahl der Songs kann sich in der Setlist geändert haben.
+        this.navigation.connect_popped(glib::clone!(
+            #[weak]
+            this,
+            move |_, _| this.refresh_setlists()
+        ));
+        this.refresh_songs();
+        this.refresh_setlists();
+        this
+    }
+
+    pub fn widget(&self) -> &adw::NavigationView {
+        &self.navigation
+    }
+
+    fn toast(&self, message: &str) {
+        show_toast(&self.toasts, message);
+    }
+
+    /// Meldet einen Fehler und liefert sonst das Ergebnis.
+    fn check<T>(&self, result: Result<T, String>) -> Option<T> {
+        result
+            .inspect_err(|message| self.toast(&format!("Fehler in der Bibliothek: {message}")))
+            .ok()
+    }
+
+    fn all_songs(&self) -> Vec<Song> {
+        let songs = self.library.borrow().songs();
+        self.check(songs).unwrap_or_default()
+    }
+
+    fn track(&self, song: &Song) -> Track {
+        Track {
+            title: song.title.clone(),
+            path: self.library.borrow().path(song),
+            pages: song.pages,
+        }
+    }
+
+    // Songs
+
+    fn refresh_songs(self: &Rc<Self>) {
+        let songs = self.all_songs();
+        show_placeholder(&self.song_stack, songs.is_empty());
+        self.songs.fill(songs, |song, row| {
+            let edit = icon_button("document-edit-symbolic", "Titel und Interpret bearbeiten");
+            edit.add_css_class("flat");
+            edit.connect_clicked(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                #[strong]
+                song,
+                move |_| this.edit_song(&song)
+            ));
+            row.add_suffix(&edit);
+            row.connect_activated(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                #[strong]
+                song,
+                move |_| (this.play)(vec![this.track(&song)], 0)
+            ));
+        });
+    }
+
+    fn edit_song(self: &Rc<Self>, song: &Song) {
+        let title = adw::EntryRow::builder().title("Titel").build();
+        title.set_text(&song.title);
+        let artist = adw::EntryRow::builder().title("Interpret").build();
+        artist.set_text(&song.artist);
+        let id = song.id;
+        self.ask(
+            "Song bearbeiten",
+            "Speichern",
+            &[&title, &artist],
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |values| {
+                    let result =
+                        this.library
+                            .borrow()
+                            .update_song(id, values[0].trim(), values[1].trim());
+                    this.check(result);
+                    this.refresh_songs();
+                }
+            ),
+        );
+    }
+
+    fn choose_files(self: &Rc<Self>) {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("PDF-Dateien"));
+        filter.add_mime_type("application/pdf");
+        let dialog = gtk::FileDialog::builder()
+            .title("PDFs importieren")
+            .default_filter(&filter)
+            .build();
+        let parent = self.navigation.root().and_downcast::<gtk::Window>();
+        glib::spawn_future_local(glib::clone!(
+            #[strong(rename_to = this)]
+            self,
+            async move {
+                match dialog.open_multiple_future(parent.as_ref()).await {
+                    Ok(files) => {
+                        let files = files.iter::<gio::File>().flatten().collect();
+                        this.import(files).await;
+                    }
+                    Err(error)
+                        if error.matches(gtk::DialogError::Dismissed)
+                            || error.matches(gtk::DialogError::Cancelled) => {}
+                    Err(error) => this.toast(error.message()),
+                }
+            }
+        ));
+    }
+
+    async fn import(self: &Rc<Self>, files: Vec<gio::File>) {
+        let mut imported = 0;
+        for file in files {
+            let folder = self.library.borrow().folder().to_owned();
+            let path = file.path();
+            let prepared = gio::spawn_blocking(move || {
+                let path = path.ok_or("Keine lokale Datei")?;
+                library::prepare_import(&path, &folder)
+            })
+            .await
+            .unwrap_or_else(|_| Err("Unerwarteter Fehler".into()));
+            let result = prepared.and_then(|import| self.library.borrow_mut().add(import));
+            match result {
+                Ok(()) => imported += 1,
+                Err(message) => {
+                    let name = file.basename().unwrap_or_default();
+                    self.toast(&format!("{}: {message}", name.display()));
+                }
+            }
+        }
+        match imported {
+            0 => {}
+            1 => self.toast("1 PDF importiert"),
+            count => self.toast(&format!("{count} PDFs importiert")),
+        }
+        self.refresh_songs();
+    }
+
+    // Setlists
+
+    fn refresh_setlists(self: &Rc<Self>) {
+        let setlists = self.library.borrow().setlists();
+        let setlists = self.check(setlists).unwrap_or_default();
+        show_placeholder(&self.setlist_stack, setlists.is_empty());
+        self.setlists.remove_all();
+        for setlist in setlists {
+            let songs = match setlist.songs {
+                1 => "1 Song".to_owned(),
+                count => format!("{count} Songs"),
+            };
+            let row = song_row(&setlist.name, &songs);
+            row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+            row.connect_activated(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_| this.open_setlist(setlist.id, &setlist.name)
+            ));
+            self.setlists.append(&row);
+        }
+    }
+
+    fn ask_new_setlist(self: &Rc<Self>) {
+        let name = adw::EntryRow::builder().title("Name").build();
+        self.ask(
+            "Neue Setlist",
+            "Anlegen",
+            &[&name],
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |values| {
+                    let result = this.library.borrow().create_setlist(values[0].trim());
+                    this.check(result);
+                    this.refresh_setlists();
+                }
+            ),
+        );
+    }
+
+    fn open_setlist(self: &Rc<Self>, id: i64, name: &str) {
+        let list = boxed_list();
+        let content = with_placeholder(
+            &column(&[list.upcast_ref()]),
+            "Noch keine Songs in der Setlist",
+            "Mit dem Plus oben fügst du Songs hinzu.",
+        );
+        let header = adw::HeaderBar::new();
+        let play = icon_button("media-playback-start-symbolic", "Von vorn spielen");
+        let add = icon_button("list-add-symbolic", "Songs hinzufügen");
+        header.pack_end(&play);
+        header.pack_end(&add);
+        let view = adw::ToolbarView::builder().content(&content).build();
+        view.add_top_bar(&header);
+
+        let page = Rc::new(SetlistPage {
+            id,
+            list,
+            content,
+            play,
+        });
+        page.play.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| this.play_setlist(id, 0)
+        ));
+        // Der Knopf hält die Seite am Leben, bis sie geschlossen wird.
+        add.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[strong]
+            page,
+            move |_| this.pick_songs(&page)
+        ));
+        self.refresh_entries(&page);
+        self.navigation.push(&adw::NavigationPage::new(&view, name));
+    }
+
+    fn refresh_entries(self: &Rc<Self>, page: &Rc<SetlistPage>) {
+        let entries = self.library.borrow().entries(page.id);
+        let entries = self.check(entries).unwrap_or_default();
+        show_placeholder(&page.content, entries.is_empty());
+        page.play.set_sensitive(!entries.is_empty());
+        page.list.remove_all();
+        let last = entries.len().saturating_sub(1);
+        for (index, entry) in entries.iter().enumerate() {
+            let row = song_row(
+                &format!("{}. {}", index + 1, entry.song.title),
+                &entry.song.artist,
+            );
+            let id = entry.id;
+            let setlist = page.id;
+            let up = icon_button("go-up-symbolic", "Nach oben");
+            up.set_sensitive(index > 0);
+            self.on_entry_button(page, &up, move |library| {
+                library.move_entry(setlist, id, Direction::Up)
+            });
+            let down = icon_button("go-down-symbolic", "Nach unten");
+            down.set_sensitive(index < last);
+            self.on_entry_button(page, &down, move |library| {
+                library.move_entry(setlist, id, Direction::Down)
+            });
+            let remove = icon_button("list-remove-symbolic", "Aus der Setlist nehmen");
+            self.on_entry_button(page, &remove, move |library| library.remove_entry(id));
+            for button in [&up, &down, &remove] {
+                button.add_css_class("flat");
+                row.add_suffix(button);
+            }
+            row.connect_activated(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_| this.play_setlist(setlist, index)
+            ));
+            page.list.append(&row);
+        }
+    }
+
+    fn on_entry_button(
+        self: &Rc<Self>,
+        page: &Rc<SetlistPage>,
+        button: &gtk::Button,
+        change: impl Fn(&mut Library) -> Result<(), String> + 'static,
+    ) {
+        button.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[weak]
+            page,
+            move |_| {
+                let result = change(&mut this.library.borrow_mut());
+                this.check(result);
+                this.refresh_entries(&page);
+            }
+        ));
+    }
+
+    fn play_setlist(&self, id: i64, start: usize) {
+        let entries = self.library.borrow().entries(id);
+        let tracks: Vec<_> = self
+            .check(entries)
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| self.track(&entry.song))
+            .collect();
+        (self.play)(tracks, start);
+    }
+
+    /// Auswahl mit Suche. Bleibt offen, damit mehrere Songs schnell gehen.
+    fn pick_songs(self: &Rc<Self>, page: &Rc<SetlistPage>) {
+        let songs = SongList::new();
+        songs.fill(self.all_songs(), |song, row| {
+            let id = song.id;
+            let added = gtk::Image::from_icon_name("object-select-symbolic");
+            added.set_visible(false);
+            row.add_suffix(&added);
+            row.connect_activated(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                #[strong]
+                page,
+                move |_| {
+                    let result = this.library.borrow().add_entry(page.id, id);
+                    if this.check(result).is_some() {
+                        added.set_visible(true);
+                    }
+                    this.refresh_entries(&page);
+                }
+            ));
+        });
+        let view = adw::ToolbarView::builder().content(&songs.widget).build();
+        view.add_top_bar(&adw::HeaderBar::new());
+        adw::Dialog::builder()
+            .title("Songs hinzufügen")
+            .content_width(480)
+            .content_height(720)
+            .child(&view)
+            .build()
+            .present(Some(&self.navigation));
+    }
+
+    /// Dialog mit Textfeldern. Das erste darf nicht leer sein.
+    fn ask(
+        &self,
+        heading: &str,
+        confirm: &str,
+        fields: &[&adw::EntryRow],
+        done: impl Fn(Vec<glib::GString>) + 'static,
+    ) {
+        const CONFIRM: &str = "confirm";
+        let list = boxed_list();
+        for field in fields {
+            field.set_activates_default(true);
+            list.append(*field);
+        }
+        let dialog = adw::AlertDialog::builder()
+            .heading(heading)
+            .extra_child(&list)
+            .default_response(CONFIRM)
+            .close_response("cancel")
+            .build();
+        dialog.add_responses(&[("cancel", "Abbrechen"), (CONFIRM, confirm)]);
+        dialog.set_response_appearance(CONFIRM, adw::ResponseAppearance::Suggested);
+
+        let filled = |field: &adw::EntryRow| !field.text().trim().is_empty();
+        dialog.set_response_enabled(CONFIRM, filled(fields[0]));
+        fields[0].connect_changed(glib::clone!(
+            #[weak]
+            dialog,
+            move |field| dialog.set_response_enabled(CONFIRM, filled(field))
+        ));
+        let fields: Vec<adw::EntryRow> = fields.iter().map(|field| (*field).clone()).collect();
+        let first = fields[0].clone();
+        dialog.connect_response(Some(CONFIRM), move |_, _| {
+            done(fields.iter().map(|field| field.text()).collect());
+        });
+        dialog.present(Some(&self.navigation));
+        first.grab_focus();
+    }
+}
+
+struct SetlistPage {
+    id: i64,
+    list: gtk::ListBox,
+    content: gtk::Stack,
+    play: gtk::Button,
+}
+
+/// Songliste mit Suchfeld.
+struct SongList {
+    widget: gtk::ScrolledWindow,
+    list: gtk::ListBox,
+    search: gtk::SearchEntry,
+    songs: Rc<RefCell<Vec<Song>>>,
+}
+
+impl SongList {
+    fn new() -> Self {
+        let search = gtk::SearchEntry::builder()
+            .placeholder_text("Titel oder Interpret suchen")
+            .height_request(TOUCH)
+            .build();
+        let list = boxed_list();
+        list.set_placeholder(Some(
+            &gtk::Label::builder()
+                .label("Nichts gefunden")
+                .margin_top(18)
+                .margin_bottom(18)
+                .css_classes(["dim-label"])
+                .build(),
+        ));
+        let songs = Rc::new(RefCell::new(Vec::<Song>::new()));
+        list.set_filter_func(glib::clone!(
+            #[strong]
+            songs,
+            #[weak]
+            search,
+            #[upgrade_or]
+            true,
+            move |row| {
+                usize::try_from(row.index())
+                    .ok()
+                    .and_then(|index| Some(songs.borrow().get(index)?.matches(&search.text())))
+                    .unwrap_or(true)
+            }
+        ));
+        search.connect_search_changed(glib::clone!(
+            #[weak]
+            list,
+            move |_| list.invalidate_filter()
+        ));
+        Self {
+            widget: column(&[search.upcast_ref(), list.upcast_ref()]),
+            list,
+            search,
+            songs,
+        }
+    }
+
+    fn fill(&self, songs: Vec<Song>, decorate: impl Fn(&Song, &adw::ActionRow)) {
+        self.list.remove_all();
+        self.search.set_visible(!songs.is_empty());
+        // Vor dem Füllen setzen: Der Filter läuft schon beim Anhängen.
+        self.songs.replace(songs);
+        let songs = self.songs.borrow().clone();
+        for song in &songs {
+            let row = song_row(&song.title, &song.artist);
+            decorate(song, &row);
+            self.list.append(&row);
+        }
+    }
+}
+
+pub fn show_toast(toasts: &adw::ToastOverlay, message: &str) {
+    let toast = adw::Toast::new(message);
+    toast.set_use_markup(false);
+    toasts.add_toast(toast);
+}
+
+pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .icon_name(icon)
+        .tooltip_text(tooltip)
+        .valign(gtk::Align::Center)
+        .width_request(TOUCH)
+        .height_request(TOUCH)
+        .build()
+}
+
+fn song_row(title: &str, subtitle: &str) -> adw::ActionRow {
+    let row = adw::ActionRow::builder().activatable(true).build();
+    // Markup vor dem Text abschalten, sonst scheitern Titel mit „&“.
+    row.set_use_markup(false);
+    row.set_title(title);
+    row.set_subtitle(subtitle);
+    row
+}
+
+fn boxed_list() -> gtk::ListBox {
+    gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .valign(gtk::Align::Start)
+        .build()
+}
+
+fn column(children: &[&gtk::Widget]) -> gtk::ScrolledWindow {
+    let column = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(18)
+        .margin_top(18)
+        .margin_bottom(18)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    for child in children {
+        column.append(*child);
+    }
+    gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(
+            &adw::Clamp::builder()
+                .maximum_size(720)
+                .child(&column)
+                .build(),
+        )
+        .build()
+}
+
+fn with_placeholder(content: &gtk::ScrolledWindow, title: &str, hint: &str) -> gtk::Stack {
+    let stack = gtk::Stack::new();
+    stack.add_named(content, Some("content"));
+    stack.add_named(
+        &adw::StatusPage::builder()
+            .icon_name("view-list-symbolic")
+            .title(title)
+            .description(hint)
+            .build(),
+        Some("empty"),
+    );
+    stack
+}
+
+fn show_placeholder(stack: &gtk::Stack, empty: bool) {
+    stack.set_visible_child_name(if empty { "empty" } else { "content" });
+}

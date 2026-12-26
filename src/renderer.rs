@@ -2,12 +2,17 @@
 //!
 //! Poppler-Objekte verlassen diesen Thread nicht, nur fertige Pixel.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use gtk::{cairo, gio, glib, prelude::*};
+
+use crate::navigation::Position;
+
+/// So viele PDFs bleiben offen: der aktuelle und der nächste Song.
+const OPEN_DOCUMENTS: usize = 2;
 
 /// Verfügbare Fläche in Gerätepixeln.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -18,7 +23,7 @@ pub struct Viewport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageKey {
-    pub page: usize,
+    pub position: Position,
     pub viewport: Viewport,
 }
 
@@ -31,10 +36,6 @@ pub struct PageImage {
 }
 
 pub enum Event {
-    Opened {
-        pages: usize,
-    },
-    OpenFailed(String),
     Rendered {
         key: PageKey,
         image: PageImage,
@@ -46,39 +47,70 @@ pub enum Event {
     },
 }
 
-/// Beim Verwerfen endet der Thread und gibt das Dokument frei.
+/// Beim Verwerfen endet der Thread und gibt die Dokumente frei.
 pub struct Renderer {
     requests: Sender<Vec<PageKey>>,
 }
 
 impl Renderer {
-    /// Öffnet die Datei. `notify` läuft im Render-Thread.
-    pub fn open(path: PathBuf, notify: impl Fn(Event) + Send + 'static) -> Self {
+    /// Rendert aus den PDFs der Songs, geöffnet wird erst bei Bedarf.
+    /// `notify` läuft im Render-Thread.
+    pub fn new(songs: Vec<PathBuf>, notify: impl Fn(Event) + Send + 'static) -> Self {
         let (requests, inbox) = mpsc::channel();
-        thread::spawn(move || run(path, &inbox, notify));
+        thread::spawn(move || run(songs, &inbox, notify));
         Self { requests }
     }
 
     /// Bestellt Seiten in dieser Reihenfolge. Ersetzt die vorige Bestellung.
     pub fn request(&self, pages: Vec<PageKey>) {
-        // Schlägt nur fehl, wenn das Öffnen scheiterte. Das ist schon gemeldet.
+        // Der Thread endet erst, wenn dieser Sender verschwindet.
         let _ = self.requests.send(pages);
     }
 }
 
-fn run(path: PathBuf, inbox: &Receiver<Vec<PageKey>>, notify: impl Fn(Event)) {
-    let uri = gio::File::for_path(path).uri();
-    let document = match poppler::Document::from_file(&uri, None) {
-        Ok(document) => document,
-        Err(error) => return notify(Event::OpenFailed(error.message().to_owned())),
-    };
-    let pages = usize::try_from(document.n_pages()).unwrap_or(0);
-    if pages == 0 {
-        return notify(Event::OpenFailed("Das PDF enthält keine Seiten".into()));
+/// Seitenzahl eines PDFs. Fehler, wenn es sich nicht öffnen lässt oder leer ist.
+pub fn page_count(path: &Path) -> Result<usize, String> {
+    match usize::try_from(open_document(path)?.n_pages()) {
+        Ok(pages) if pages > 0 => Ok(pages),
+        _ => Err("Das PDF enthält keine Seiten".into()),
     }
-    notify(Event::Opened { pages });
+}
 
-    let mut order = Vec::new();
+fn open_document(path: &Path) -> Result<poppler::Document, String> {
+    let uri = gio::File::for_path(path).uri();
+    poppler::Document::from_file(&uri, None).map_err(|error| error.message().to_owned())
+}
+
+/// Zuletzt benutzte Dokumente, das neueste hinten.
+struct Documents {
+    songs: Vec<PathBuf>,
+    open: Vec<(usize, poppler::Document)>,
+}
+
+impl Documents {
+    fn get(&mut self, song: usize) -> Result<&poppler::Document, String> {
+        let entry = match self.open.iter().position(|(open, _)| *open == song) {
+            Some(index) => self.open.remove(index),
+            None => {
+                let path = self.songs.get(song).ok_or("Song nicht gefunden")?;
+                let document = open_document(path)?;
+                if self.open.len() >= OPEN_DOCUMENTS {
+                    self.open.remove(0);
+                }
+                (song, document)
+            }
+        };
+        self.open.push(entry);
+        Ok(&self.open[self.open.len() - 1].1)
+    }
+}
+
+fn run(songs: Vec<PathBuf>, inbox: &Receiver<Vec<PageKey>>, notify: impl Fn(Event)) {
+    let mut documents = Documents {
+        songs,
+        open: Vec::new(),
+    };
+    let mut order: Vec<PageKey> = Vec::new();
     loop {
         if order.is_empty() {
             match inbox.recv() {
@@ -95,7 +127,9 @@ fn run(path: PathBuf, inbox: &Receiver<Vec<PageKey>>, notify: impl Fn(Event)) {
 
         let key = order.remove(0);
         let start = Instant::now();
-        let result = render(&document, key);
+        let result = documents
+            .get(key.position.song)
+            .and_then(|document| render(document, key));
 
         // Kam währenddessen eine neue Bestellung, zählt die fertige Seite mit.
         if !take_latest(inbox, &mut order) {
@@ -126,7 +160,7 @@ fn take_latest(inbox: &Receiver<Vec<PageKey>>, order: &mut Vec<PageKey>) -> bool
 }
 
 fn render(document: &poppler::Document, key: PageKey) -> Result<PageImage, String> {
-    let page = i32::try_from(key.page)
+    let page = i32::try_from(key.position.page)
         .ok()
         .filter(|index| *index < document.n_pages())
         .and_then(|index| document.page(index))
@@ -190,9 +224,9 @@ mod tests {
         path
     }
 
-    fn key(page: usize) -> PageKey {
+    fn key(song: usize, page: usize) -> PageKey {
         PageKey {
-            page,
+            position: Position { song, page },
             viewport: Viewport {
                 width: 100,
                 height: 100,
@@ -200,9 +234,9 @@ mod tests {
         }
     }
 
-    fn open(path: PathBuf) -> (Renderer, Receiver<Event>) {
+    fn start(songs: Vec<PathBuf>) -> (Renderer, Receiver<Event>) {
         let (tx, rx) = mpsc::channel();
-        let renderer = Renderer::open(path, move |event| {
+        let renderer = Renderer::new(songs, move |event| {
             let _ = tx.send(event);
         });
         (renderer, rx)
@@ -221,40 +255,43 @@ mod tests {
     }
 
     #[test]
-    fn renders_requested_pages_in_order() {
-        let path = sample_pdf("order", 3);
-        let (renderer, events) = open(path.clone());
-        assert!(matches!(
-            events.recv_timeout(TIMEOUT),
-            Ok(Event::Opened { pages: 3 })
-        ));
+    fn renders_across_songs_in_order() {
+        let songs: Vec<_> = (0..3)
+            .map(|song| sample_pdf(&format!("order{song}"), 3))
+            .collect();
+        let (renderer, events) = start(songs.clone());
 
-        renderer.request(vec![key(2), key(1)]);
-        for (page, gray) in [(2, 102), (1, 51)] {
-            let Ok(Event::Rendered { key, image, .. }) = events.recv_timeout(TIMEOUT) else {
-                panic!("Seite {page} fehlt");
+        // Mehr Songs, als gleichzeitig offen bleiben, und wieder zurück.
+        let order = [(0, 2), (1, 0), (2, 1), (0, 1)];
+        renderer.request(order.iter().map(|(song, page)| key(*song, *page)).collect());
+        for (song, page) in order {
+            let Ok(Event::Rendered {
+                key: done, image, ..
+            }) = events.recv_timeout(TIMEOUT)
+            else {
+                panic!("Song {song}, Seite {page} fehlt");
             };
-            assert_eq!(key.page, page);
+            assert_eq!(done, key(song, page));
             assert_eq!((image.width, image.height), (50, 100));
             let center = 50 * image.stride + 25 * 4;
-            assert_eq!(image.data[center], gray);
+            assert_eq!(usize::from(image.data[center]), page * 51);
         }
-        std::fs::remove_file(path).unwrap();
+        for song in songs {
+            std::fs::remove_file(song).unwrap();
+        }
     }
 
     #[test]
-    fn reports_missing_page_and_carries_on() {
-        let path = sample_pdf("missing", 1);
-        let (renderer, events) = open(path.clone());
-        renderer.request(vec![key(7), key(0)]);
-        assert!(matches!(
-            events.recv_timeout(TIMEOUT),
-            Ok(Event::Opened { .. })
-        ));
-        assert!(matches!(
-            events.recv_timeout(TIMEOUT),
-            Ok(Event::RenderFailed { .. })
-        ));
+    fn broken_song_does_not_stop_the_next() {
+        let path = sample_pdf("broken", 1);
+        let (renderer, events) = start(vec!["/gibt/es/nicht.pdf".into(), path.clone()]);
+        renderer.request(vec![key(0, 0), key(1, 7), key(1, 0)]);
+        for _ in 0..2 {
+            assert!(matches!(
+                events.recv_timeout(TIMEOUT),
+                Ok(Event::RenderFailed { .. })
+            ));
+        }
         assert!(matches!(
             events.recv_timeout(TIMEOUT),
             Ok(Event::Rendered { .. })
@@ -263,22 +300,21 @@ mod tests {
     }
 
     #[test]
-    fn reports_unreadable_file() {
-        let (_renderer, events) = open("/gibt/es/nicht.pdf".into());
-        assert!(matches!(
-            events.recv_timeout(TIMEOUT),
-            Ok(Event::OpenFailed(_))
-        ));
+    fn counts_pages() {
+        let path = sample_pdf("count", 4);
+        assert_eq!(page_count(&path), Ok(4));
+        std::fs::remove_file(path).unwrap();
+        assert!(page_count(Path::new("/gibt/es/nicht.pdf")).is_err());
     }
 
     #[test]
     fn newest_order_wins() {
         let (tx, rx) = mpsc::channel();
-        tx.send(vec![key(1)]).unwrap();
-        tx.send(vec![key(5)]).unwrap();
-        let mut order = vec![key(0)];
+        tx.send(vec![key(0, 1)]).unwrap();
+        tx.send(vec![key(0, 5)]).unwrap();
+        let mut order = vec![key(0, 0)];
         assert!(take_latest(&rx, &mut order));
-        assert_eq!(order, vec![key(5)]);
+        assert_eq!(order, vec![key(0, 5)]);
         drop(tx);
         assert!(!take_latest(&rx, &mut order));
     }

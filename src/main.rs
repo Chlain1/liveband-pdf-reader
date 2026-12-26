@@ -1,3 +1,5 @@
+mod library;
+mod library_view;
 mod navigation;
 mod page_cache;
 mod renderer;
@@ -60,7 +62,7 @@ fn main() -> glib::ExitCode {
     app.connect_open(move |app, files, _| {
         let window = show(app);
         if let Some(path) = files.first().and_then(|file| file.path()) {
-            window.open(&path);
+            window.open_file(&path);
         }
     });
     app.run()
