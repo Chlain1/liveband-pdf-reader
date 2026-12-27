@@ -10,6 +10,8 @@ use std::ops::Range;
 
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 
+use crate::dark;
+
 /// Kantenlänge einer Kachel.
 const TILE: usize = 256;
 /// Auflösung der Masken: So lang ist die längste Kante jeder Seite.
@@ -48,6 +50,15 @@ impl Layer {
             Self::Blue => [22, 88, 214],
             Self::Green => [20, 134, 62],
             Self::Black => [0, 0, 0],
+        }
+    }
+
+    /// Dieselbe Farbe auf dunklen Noten.
+    pub fn color_on_dark(self) -> [u8; 3] {
+        match self {
+            // Gedämpft, damit helle Noten darauf lesbar bleiben.
+            Self::Marker => [90, 75, 0],
+            _ => dark::swap(self.color()),
         }
     }
 }
@@ -204,6 +215,7 @@ pub struct Pixels<'a> {
     pub origin: (usize, usize),
     /// Maskenpixel je Pixel.
     pub step: f64,
+    pub dark: bool,
 }
 
 /// Maskenpixel je Punkt für eine Seite dieser Größe.
@@ -424,7 +436,15 @@ impl Sheet {
             let Some(mask) = self.patch(layer, source) else {
                 continue;
             };
-            let [red, green, blue] = layer.color().map(u32::from);
+            let color = if page.dark {
+                layer.color_on_dark()
+            } else {
+                layer.color()
+            };
+            let [red, green, blue] = color.map(u32::from);
+            // Der Marker färbt den Grund, die Noten behalten ihre Farbe. Auf
+            // dunklen Seiten geschieht dasselbe mit umgekehrten Werten.
+            let flip = if page.dark { 255 } else { 0 };
             let width = source.right - source.left;
             for (index, &(top, bottom, fy)) in rows.at.iter().enumerate() {
                 let upper = &mask[top * width..][..width];
@@ -457,8 +477,8 @@ impl Sheet {
                     for (channel, color) in pixel.iter_mut().zip([blue, green, red]) {
                         let old = u32::from(*channel);
                         let new = if layer == Layer::Marker {
-                            // Multiplizieren, damit die Noten schwarz bleiben.
-                            old * (255 * 255 - alpha * (255 - color)) / (255 * 255)
+                            let tint = 255 - (color ^ flip);
+                            ((old ^ flip) * (255 * 255 - alpha * tint) / (255 * 255)) ^ flip
                         } else {
                             (old * (255 - alpha) + color * alpha + 127) / 255
                         };
@@ -737,6 +757,7 @@ mod tests {
                 stride: 4,
                 origin: ((100.0 * zoom) as usize, 0),
                 step: 1.0 / zoom,
+                dark: false,
             };
             let all = Area {
                 left: 0,
@@ -773,6 +794,7 @@ mod tests {
             stride: width * 4,
             origin: (0, 0),
             step: 1600.0 / width as f64,
+            dark: false,
         }
     }
 
@@ -861,5 +883,26 @@ mod tests {
         let on = |gray: u8| sheet.compose(&pixels(&[gray; 1600 * 4 * 8], 1600), cut);
         assert_eq!(on(0).unwrap()[..3], [0, 0, 0]);
         assert_eq!(on(255).unwrap()[..3], [40, 225, 255]);
+
+        // Umgekehrt auf dunklen Seiten: Die Noten bleiben weiß.
+        let on_dark = |gray: u8| {
+            let page = [gray; 1600 * 4 * 8];
+            let page = Pixels {
+                dark: true,
+                ..pixels(&page, 1600)
+            };
+            sheet.compose(&page, cut).unwrap()
+        };
+        assert_eq!(on_dark(255)[..3], [255, 255, 255]);
+        assert_eq!(on_dark(0)[..3], [0, 75, 90]);
+    }
+
+    #[test]
+    fn every_color_shows_on_dark_pages() {
+        for layer in Layer::ALL {
+            let brightest = layer.color_on_dark().into_iter().max();
+            assert!(brightest >= Some(90), "{layer:?}");
+        }
+        assert_eq!(Layer::Black.color_on_dark(), [255, 255, 255]);
     }
 }

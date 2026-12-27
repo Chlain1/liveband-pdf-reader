@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Notenblatt mit dunkler Unterkante -->
+  <rect x="12" y="16" width="104" height="104" rx="18" fill="#9a9996"/>
+  <rect x="12" y="10" width="104" height="104" rx="18" fill="#fff"/>
+  <!-- Textmarker -->
+  <path d="M22 70h84v22H22z" fill="#f8e45c"/>
+  <path d="M22 34h84M22 48h84M22 62h84M22 76h84M22 90h84" stroke="#c0bfbc" stroke-width="2.5"/>
+  <!-- Zwei verbundene Achtel -->
+  <g fill="#241f31">
+    <ellipse cx="42" cy="88" rx="12.5" ry="9.5" transform="rotate(-20 42 88)"/>
+    <ellipse cx="82" cy="78" rx="12.5" ry="9.5" transform="rotate(-20 82 78)"/>
+    <path d="M47.5 36 94 25v52h-6V42L53.5 50v36h-6z"/>
+  </g>
+</svg>

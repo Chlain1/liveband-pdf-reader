@@ -30,14 +30,17 @@ fi
 cargo build --release --locked
 
 install -Dm755 "target/release/$APP" "$BIN_DIR/$APP"
+install -Dm644 "data/$APP_ID.svg" "$DATA_DIR/icons/hicolor/scalable/apps/$APP_ID.svg"
+# Sonst übersieht GNOME das neue Icon, falls es einen älteren Zwischenspeicher gibt.
+touch "$DATA_DIR/icons/hicolor"
 mkdir -p "$DATA_DIR/applications"
 cat > "$DATA_DIR/applications/$APP_ID.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Noten
-Comment=Noten anzeigen und blättern
+Comment=Noten anzeigen, blättern und beschriften
 Exec="$BIN_DIR/$APP" %f
-Icon=x-office-document
+Icon=$APP_ID
 Terminal=false
 Categories=AudioVideo;Audio;Music;
 StartupNotify=true

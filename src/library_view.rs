@@ -6,7 +6,8 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use crate::library::{self, Direction, Library, Song};
+use crate::library::{self, Direction, Library, Place, Song, State};
+use crate::navigation::Position;
 use crate::score_view::Source;
 
 const SONGS: &str = "songs";
@@ -23,9 +24,11 @@ pub struct Track {
     pub title: String,
     pub source: Source,
     pub pages: usize,
+    /// Platz in der Setlist, aus der gespielt wird.
+    pub entry: Option<i64>,
 }
 
-type Play = Box<dyn Fn(Vec<Track>, usize)>;
+type Play = Box<dyn Fn(Vec<Track>, Position)>;
 
 pub struct LibraryView {
     library: Rc<RefCell<Library>>,
@@ -39,7 +42,7 @@ pub struct LibraryView {
 }
 
 impl LibraryView {
-    /// `play` öffnet die Songs in der Notenansicht, beginnend beim Index.
+    /// `play` öffnet die Songs in der Notenansicht, beginnend an der Position.
     pub fn new(library: Rc<RefCell<Library>>, toasts: &adw::ToastOverlay, play: Play) -> Rc<Self> {
         let songs = SongList::new();
         let song_stack = with_placeholder(
@@ -77,6 +80,7 @@ impl LibraryView {
             .build();
         let add = icon_button("list-add-symbolic", "PDFs importieren");
         header.pack_start(&add);
+        header.pack_end(&dark_button());
         pages.connect_visible_child_name_notify(glib::clone!(
             #[weak]
             add,
@@ -129,6 +133,10 @@ impl LibraryView {
         &self.navigation
     }
 
+    pub fn save_state(&self, state: &State) -> Result<(), String> {
+        self.library.borrow().save_state(state)
+    }
+
     fn toast(&self, message: &str) {
         show_toast(&self.toasts, message);
     }
@@ -153,10 +161,38 @@ impl LibraryView {
                 id: Some(song.id),
             },
             pages: song.pages,
+            entry: None,
+        }
+    }
+
+    /// Schlägt die Seite von vor dem Neustart auf, wenn es sie noch gibt.
+    pub fn resume(self: &Rc<Self>, place: Place) {
+        let Some(entry) = place.entry else {
+            let songs = self.all_songs();
+            if let Some(song) = songs.iter().find(|song| song.id == place.song) {
+                self.play_song(song, place.page);
+            }
+            return;
+        };
+        let setlist = self.library.borrow().setlist_of(entry);
+        let Some(setlist) = self.check(setlist).flatten() else {
+            return;
+        };
+        let entries = self.library.borrow().entries(setlist.id);
+        let entries = self.check(entries).unwrap_or_default();
+        if let Some(song) = entries.iter().position(|other| other.id == entry) {
+            // Zurück geht es dann wie vorher in die Setlist.
+            self.open_setlist(setlist.id, &setlist.name);
+            let page = place.page;
+            self.play_setlist(setlist.id, Position { song, page });
         }
     }
 
     // Songs
+
+    fn play_song(&self, song: &Song, page: usize) {
+        (self.play)(vec![self.track(song)], Position { song: 0, page });
+    }
 
     fn refresh_songs(self: &Rc<Self>) {
         let songs = self.all_songs();
@@ -177,7 +213,7 @@ impl LibraryView {
                 self,
                 #[strong]
                 song,
-                move |_| (this.play)(vec![this.track(&song)], 0)
+                move |_| this.play_song(&song, 0)
             ));
         });
     }
@@ -366,7 +402,7 @@ impl LibraryView {
         page.play.connect_clicked(glib::clone!(
             #[weak(rename_to = this)]
             self,
-            move |_| this.play_setlist(id, 0)
+            move |_| this.play_setlist(id, Position { song: 0, page: 0 })
         ));
         // Der Knopf hält die Seite am Leben, bis sie geschlossen wird.
         add.connect_clicked(glib::clone!(
@@ -437,7 +473,13 @@ impl LibraryView {
             row.connect_activated(glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |_| this.play_setlist(setlist, index)
+                move |_| {
+                    let start = Position {
+                        song: index,
+                        page: 0,
+                    };
+                    this.play_setlist(setlist, start);
+                }
             ));
             page.list.append(&row);
         }
@@ -462,13 +504,16 @@ impl LibraryView {
         ));
     }
 
-    fn play_setlist(&self, id: i64, start: usize) {
+    fn play_setlist(&self, id: i64, start: Position) {
         let entries = self.library.borrow().entries(id);
         let tracks: Vec<_> = self
             .check(entries)
             .unwrap_or_default()
             .iter()
-            .map(|entry| self.track(&entry.song))
+            .map(|entry| Track {
+                entry: Some(entry.id),
+                ..self.track(&entry.song)
+            })
             .collect();
         (self.play)(tracks, start);
     }
@@ -652,6 +697,23 @@ pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
         .width_request(TOUCH)
         .height_request(TOUCH)
         .build()
+}
+
+/// Knopf, der eine Einstellung des Fensters an- und ausschaltet.
+pub fn switch_button(icon: &str, tooltip: &str, action: &str) -> gtk::ToggleButton {
+    gtk::ToggleButton::builder()
+        .icon_name(icon)
+        .tooltip_text(tooltip)
+        .action_name(action)
+        .valign(gtk::Align::Center)
+        .width_request(TOUCH)
+        .height_request(TOUCH)
+        .css_classes(["flat"])
+        .build()
+}
+
+pub fn dark_button() -> gtk::ToggleButton {
+    switch_button("weather-clear-night-symbolic", "Dunkelmodus", "win.dark")
 }
 
 fn song_row(title: &str, subtitle: &str) -> adw::ActionRow {

@@ -1,5 +1,6 @@
 mod annotations;
 mod contact;
+mod dark;
 mod library;
 mod library_view;
 mod navigation;
@@ -57,22 +58,29 @@ fn main() -> glib::ExitCode {
     });
 
     let window = Rc::new(RefCell::new(None::<Rc<Window>>));
-    let show = move |app: &adw::Application| {
+    let show = move |app: &adw::Application, resume: bool| {
         let window = window
             .borrow_mut()
-            .get_or_insert_with(|| Window::new(app, dev.get()))
+            .get_or_insert_with(|| {
+                let window = Window::new(app, dev.get());
+                if resume {
+                    window.resume();
+                }
+                window
+            })
             .clone();
-        window.present();
+        window.present(app);
         window
     };
     app.connect_activate({
         let show = show.clone();
         move |app| {
-            show(app);
+            show(app, true);
         }
     });
     app.connect_open(move |app, files, _| {
-        let window = show(app);
+        // Wer eine Datei öffnet, will diese sehen.
+        let window = show(app, false);
         if let Some(path) = files.first().and_then(|file| file.path()) {
             window.open_file(&path);
         }

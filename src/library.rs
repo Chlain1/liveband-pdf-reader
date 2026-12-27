@@ -11,7 +11,7 @@ use crate::annotations::{Change, Key, Layer};
 use crate::renderer;
 
 /// Schritte von einer Version der Datenbank zur nächsten.
-const VERSIONS: [&str; 2] = [
+const VERSIONS: [&str; 3] = [
     "
     CREATE TABLE songs (
         id     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -43,6 +43,18 @@ const VERSIONS: [&str; 2] = [
         PRIMARY KEY (song_id, page, layer, x, y)
     );
     PRAGMA user_version = 2;
+    ",
+    // Immer genau eine Zeile.
+    "
+    CREATE TABLE state (
+        dark     INTEGER NOT NULL,
+        locked   INTEGER NOT NULL,
+        song_id  INTEGER,
+        entry_id INTEGER,
+        page     INTEGER
+    );
+    INSERT INTO state (dark, locked) VALUES (0, 0);
+    PRAGMA user_version = 3;
     ",
 ];
 
@@ -88,6 +100,25 @@ pub struct Setlist {
 pub struct Entry {
     pub id: i64,
     pub song: Song,
+}
+
+/// Was nach einem Neustart wieder so sein soll wie vorher.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct State {
+    pub dark: bool,
+    /// Zeichnen ist gesperrt.
+    pub locked: bool,
+    /// `None`, wenn keine Noten offen sind.
+    pub place: Option<Place>,
+}
+
+/// Aufgeschlagene Seite.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    pub song: i64,
+    /// Platz in der Setlist, aus der gespielt wird.
+    pub entry: Option<i64>,
+    pub page: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -305,6 +336,51 @@ impl Library {
                 .map_err(text)?;
         }
         transaction.commit().map_err(text)
+    }
+
+    /// Setlist, zu der ein Platz gehört. `None`, wenn es ihn nicht mehr gibt.
+    pub fn setlist_of(&self, entry: i64) -> Result<Option<Setlist>> {
+        let ids = self.query(
+            "SELECT setlist_id FROM setlist_entries WHERE id = ?1",
+            [entry],
+            |row| row.get::<_, i64>(0),
+        )?;
+        let mut setlists = self.setlists()?;
+        setlists.retain(|setlist| ids.contains(&setlist.id));
+        Ok(setlists.pop())
+    }
+
+    pub fn state(&self) -> Result<State> {
+        self.db
+            .query_row("SELECT * FROM state", [], |row| {
+                let song: Option<i64> = row.get("song_id")?;
+                let entry = row.get("entry_id")?;
+                let page: Option<i64> = row.get("page")?;
+                Ok(State {
+                    dark: row.get("dark")?,
+                    locked: row.get("locked")?,
+                    place: song.map(|song| Place {
+                        song,
+                        entry,
+                        page: page.and_then(|page| page.try_into().ok()).unwrap_or(0),
+                    }),
+                })
+            })
+            .map_err(text)
+    }
+
+    pub fn save_state(&self, state: &State) -> Result<()> {
+        let place = state.place;
+        self.execute(
+            "UPDATE state SET dark = ?1, locked = ?2, song_id = ?3, entry_id = ?4, page = ?5",
+            params![
+                state.dark,
+                state.locked,
+                place.map(|place| place.song),
+                place.and_then(|place| place.entry),
+                place.map(|place| place.page as i64),
+            ],
+        )
     }
 
     /// Gespeicherte Kacheln einer Seite, komprimiert.
@@ -648,11 +724,53 @@ mod tests {
                 .save_annotations(1, 0, &[change(Layer::Red, 0, Some(b"x"))])
                 .unwrap();
             assert_eq!(library.annotations(1, 0).unwrap().len(), 1);
+            assert_eq!(library.state(), Ok(State::default()));
         }
 
         let newer = Connection::open(data.join("library.db")).unwrap();
         newer.pragma_update(None, "user_version", 99).unwrap();
         assert!(Library::open(&data).is_err());
+    }
+
+    #[test]
+    fn state_survives_reopening() {
+        let folder = Folder::new("state");
+        let data = folder.0.join("data");
+        let mut state = State {
+            dark: true,
+            locked: false,
+            place: Some(Place {
+                song: 7,
+                entry: Some(3),
+                page: 4,
+            }),
+        };
+        let library = Library::open(&data).unwrap();
+        assert_eq!(library.state(), Ok(State::default()));
+        library.save_state(&state).unwrap();
+        assert_eq!(Library::open(&data).unwrap().state(), Ok(state));
+
+        state.locked = true;
+        state.place = None;
+        library.save_state(&state).unwrap();
+        assert_eq!(Library::open(&data).unwrap().state(), Ok(state));
+    }
+
+    #[test]
+    fn finds_the_setlist_of_an_entry() {
+        let folder = Folder::new("setlist-of");
+        let library = with_songs(&folder, &["A"]);
+        library.create_setlist("Eins").unwrap();
+        library.create_setlist("Zwei").unwrap();
+        let song = library.songs().unwrap()[0].id;
+        for setlist in library.setlists().unwrap() {
+            library.add_entry(setlist.id, song).unwrap();
+            let entry = library.entries(setlist.id).unwrap()[0].id;
+            let found = library.setlist_of(entry).unwrap().unwrap();
+            assert_eq!((found.id, found.name), (setlist.id, setlist.name));
+            library.remove_entry(entry).unwrap();
+            assert_eq!(library.setlist_of(entry), Ok(None));
+        }
     }
 
     #[test]

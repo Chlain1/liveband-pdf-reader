@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use gtk::{cairo, gio, glib, prelude::*};
 
+use crate::dark;
 use crate::navigation::Position;
 
 /// So viele PDFs bleiben offen: der aktuelle und der nächste Song.
@@ -41,6 +42,8 @@ pub struct PageKey {
     pub viewport: Viewport,
     /// `None`: die ganze Seite.
     pub crop: Option<Crop>,
+    /// Helle Noten auf schwarzem Grund.
+    pub dark: bool,
 }
 
 /// Fertige Seite oder ein Ausschnitt davon im Format BGRA, 4 Byte je Pixel, überall deckend.
@@ -55,6 +58,7 @@ pub struct PageImage {
     pub scale: f64,
     /// Linke obere Ecke des Ausschnitts in Pixeln, `(0, 0)` bei ganzen Seiten.
     pub origin: (usize, usize),
+    pub dark: bool,
 }
 
 pub enum Event {
@@ -205,7 +209,7 @@ fn render(document: &poppler::Document, key: PageKey) -> Result<PageImage, Strin
 
     // Mit Deckkraft, obwohl sie überall voll ist: Ohne sie wandelt GTK die Seite
     // bei jedem Bild um, und Schreiben kostet ein Vielfaches.
-    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)
+    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)
         .map_err(|e| e.to_string())?;
     {
         let cr = cairo::Context::new(&surface).map_err(|e| e.to_string())?;
@@ -217,6 +221,9 @@ fn render(document: &poppler::Document, key: PageKey) -> Result<PageImage, Strin
         cr.status().map_err(|e| e.to_string())?;
     }
 
+    if key.dark {
+        dark::swap_all(&mut surface.data().map_err(|e| e.to_string())?);
+    }
     let stride = surface.stride() as usize;
     let data = surface.take_data().map_err(|e| e.to_string())?;
     Ok(PageImage {
@@ -227,6 +234,7 @@ fn render(document: &poppler::Document, key: PageKey) -> Result<PageImage, Strin
         size: (page_width, page_height),
         scale,
         origin,
+        dark: key.dark,
     })
 }
 
@@ -272,6 +280,7 @@ mod tests {
                 height: 100,
             },
             crop: None,
+            dark: false,
         }
     }
 
@@ -343,13 +352,19 @@ mod tests {
             }),
             ..key(0, 0)
         };
-        renderer.request(vec![crop(40, 0), crop(150, 330), crop(200, 0)]);
-        let Ok(Event::Rendered { image, .. }) = events.recv_timeout(TIMEOUT) else {
-            panic!("Ausschnitt fehlt");
+        let dark = PageKey {
+            dark: true,
+            ..crop(40, 0)
         };
-        assert_eq!((image.width, image.height), (100, 100));
-        assert_eq!((image.origin, image.scale), ((40, 0), 1.0));
-        assert_eq!((image.data[59 * 4], image.data[60 * 4]), (255, 0));
+        renderer.request(vec![crop(40, 0), dark, crop(150, 330), crop(200, 0)]);
+        for (left, right) in [([255; 4], [0, 0, 0, 255]), ([0, 0, 0, 255], [255; 4])] {
+            let Ok(Event::Rendered { image, .. }) = events.recv_timeout(TIMEOUT) else {
+                panic!("Ausschnitt fehlt");
+            };
+            assert_eq!((image.width, image.height), (100, 100));
+            assert_eq!((image.origin, image.scale), ((40, 0), 1.0));
+            assert_eq!(image.data[59 * 4..61 * 4], [left, right].concat());
+        }
         // Am Rand endet der Ausschnitt mit der Seite, dahinter gibt es keinen.
         let Ok(Event::Rendered { image, .. }) = events.recv_timeout(TIMEOUT) else {
             panic!("Ausschnitt am Rand fehlt");

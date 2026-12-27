@@ -1,15 +1,16 @@
 //! Hauptfenster: Bibliothek und Notenansicht.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
-use crate::library::Library;
-use crate::library_view::{LibraryView, TOUCH, Track, icon_button, show_toast};
-use crate::navigation::Navigation;
+use crate::library::{Library, Place, State};
+use crate::library_view::{LibraryView, TOUCH, Track, dark_button, icon_button, show_toast};
+use crate::navigation::{Navigation, Position};
 use crate::renderer;
 use crate::score_view::{Notice, ScoreView, Source};
 use crate::tool_bar::ToolBar;
@@ -17,6 +18,21 @@ use crate::touch;
 
 const LIBRARY: &str = "library";
 const SCORE: &str = "score";
+/// So lange nach dem Blättern wird die Seite gemerkt. Schnelles Blättern soll
+/// nicht auf die Platte warten.
+const REMEMBER: Duration = Duration::from_millis(300);
+/// Nach einem Neustart erst, wenn die Seite sicher läuft. Eine Seite, an der die
+/// App abstürzt, schlägt sie so nicht jedes Mal wieder auf.
+const REMEMBER_RESUMED: Duration = Duration::from_secs(3);
+
+/// Ein geöffneter Song.
+struct Playing {
+    title: String,
+    /// Kennung in der Bibliothek.
+    song: Option<i64>,
+    /// Platz in der Setlist.
+    entry: Option<i64>,
+}
 
 pub struct Window {
     window: adw::ApplicationWindow,
@@ -29,8 +45,12 @@ pub struct Window {
     previous: gtk::Button,
     next: gtk::Button,
     view: ScoreView,
-    titles: RefCell<Vec<String>>,
+    playing: RefCell<Vec<Playing>>,
+    /// Fehlt, wenn sich die Bibliothek nicht öffnen lässt.
     library: RefCell<Option<Rc<LibraryView>>>,
+    /// Wie zuletzt gespeichert.
+    state: Cell<State>,
+    remember: RefCell<Option<glib::SourceId>>,
     /// Im Entwicklungsmodus bleibt das Fenster ein Fenster.
     dev: bool,
 }
@@ -43,6 +63,7 @@ impl Window {
         let header = adw::HeaderBar::builder().title_widget(&title).build();
         header.pack_start(&close);
         let tools = ToolBar::new(&view);
+        header.pack_end(&dark_button());
         header.pack_end(tools.widget());
 
         let previous = song_button("Voriger Song");
@@ -90,11 +111,14 @@ impl Window {
             previous,
             next,
             view,
-            titles: RefCell::default(),
+            playing: RefCell::default(),
             library: RefCell::default(),
+            state: Cell::default(),
+            remember: RefCell::default(),
             dev,
         });
         this.add_library();
+        this.add_switches();
 
         close.connect_clicked(glib::clone!(
             #[weak]
@@ -119,7 +143,10 @@ impl Window {
             #[weak]
             this,
             move |notice| match notice {
-                Notice::PageChanged => this.update_position(),
+                Notice::PageChanged => {
+                    this.update_position();
+                    this.remember_after(REMEMBER);
+                }
                 Notice::UndoChanged => this.tools.set_can_undo(this.view.can_undo()),
                 Notice::Failed(message) => show_toast(&this.toasts, &message),
             }
@@ -131,6 +158,7 @@ impl Window {
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |_| {
+                this.remember_place();
                 this.view.close();
                 glib::Propagation::Proceed
             }
@@ -156,8 +184,10 @@ impl Window {
 
     fn add_library(self: &Rc<Self>) {
         let data = glib::user_data_dir().join(env!("CARGO_PKG_NAME"));
-        match Library::open(&data) {
-            Ok(library) => {
+        let opened = Library::open(&data).and_then(|library| Ok((library.state()?, library)));
+        match opened {
+            Ok((state, library)) => {
+                self.state.set(state);
                 let library = Rc::new(RefCell::new(library));
                 self.view.set_library(library.clone());
                 let view = LibraryView::new(
@@ -189,8 +219,134 @@ impl Window {
         self.stack.set_visible_child_name(LIBRARY);
     }
 
-    pub fn present(&self) {
+    /// Dunkelmodus und Sperre. Die Knöpfe dazu finden sie über ihren Namen.
+    fn add_switches(self: &Rc<Self>) {
+        let state = self.state.get();
+        self.add_switch("dark", state.dark, |this, dark| {
+            adw::StyleManager::default().set_color_scheme(if dark {
+                adw::ColorScheme::ForceDark
+            } else {
+                adw::ColorScheme::Default
+            });
+            this.view.set_dark(dark);
+            this.tools.set_dark(dark);
+            this.save_state(State {
+                dark,
+                ..this.state.get()
+            });
+        });
+        self.add_switch("locked", state.locked, |this, locked| {
+            this.view.set_locked(locked);
+            this.tools.set_locked(locked);
+            this.save_state(State {
+                locked,
+                ..this.state.get()
+            });
+        });
+    }
+
+    fn add_switch(self: &Rc<Self>, name: &str, on: bool, apply: impl Fn(&Self, bool) + 'static) {
+        apply(self, on);
+        let action = gio::SimpleAction::new_stateful(name, None, &on.to_variant());
+        action.connect_state_notify(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |action| {
+                let on = action.state().and_then(|state| state.get());
+                apply(&this, on.unwrap_or(false));
+            }
+        ));
+        self.window.add_action(&action);
+    }
+
+    /// Zeigt das Fenster und hält den Bildschirm wach, solange es zu sehen ist.
+    pub fn present(&self, app: &adw::Application) {
+        let first = !self.window.is_visible();
+        let in_score = self.view.navigation().current().is_some();
+        // Nicht beides vor dem ersten Bild: GNOME kennt sonst nach dem Vollbild
+        // keine Größe für das maximierte Fenster.
+        if first && !self.dev && !in_score {
+            self.window.maximize();
+        }
         self.window.present();
+        if first {
+            // Erst jetzt, denn GNOME knüpft die Sperre an das sichtbare Fenster.
+            // Andere Oberflächen ohne diese Sperre stört der Aufruf nicht.
+            app.inhibit(
+                Some(&self.window),
+                gtk::ApplicationInhibitFlags::IDLE,
+                Some("Noten sind geöffnet"),
+            );
+        }
+    }
+
+    /// Macht dort weiter, wo die App zuletzt geschlossen wurde oder abgestürzt ist.
+    pub fn resume(self: &Rc<Self>) {
+        let state = self.state.get();
+        let Some(place) = state.place else {
+            return;
+        };
+        self.save_state(State {
+            place: None,
+            ..state
+        });
+        if let Some(library) = self.library.borrow().as_ref() {
+            library.resume(place);
+        }
+        if self.view.navigation().current().is_some() {
+            self.show_bars(false);
+            self.remember_after(REMEMBER_RESUMED);
+        }
+    }
+
+    fn remember_after(self: &Rc<Self>, delay: Duration) {
+        let later = glib::timeout_add_local_once(
+            delay,
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || {
+                    // Schon abgelaufen, also nicht mehr abzubrechen.
+                    this.remember.take();
+                    this.remember_place();
+                }
+            ),
+        );
+        if let Some(earlier) = self.remember.replace(Some(later)) {
+            earlier.remove();
+        }
+    }
+
+    /// Merkt sich die aufgeschlagene Seite für den nächsten Start.
+    fn remember_place(&self) {
+        if let Some(later) = self.remember.take() {
+            later.remove();
+        }
+        let place = self.view.navigation().current().and_then(|at| {
+            let playing = self.playing.borrow();
+            let Playing { song, entry, .. } = playing[at.song];
+            Some(Place {
+                song: song?,
+                entry,
+                page: at.page,
+            })
+        });
+        self.save_state(State {
+            place,
+            ..self.state.get()
+        });
+    }
+
+    fn save_state(&self, state: State) {
+        if self.state.replace(state) == state {
+            return;
+        }
+        if let Some(library) = self.library.borrow().as_ref()
+            && let Err(message) = library.save_state(&state)
+        {
+            // Kein Hinweis auf dem Bildschirm, der stört nur beim Spielen.
+            eprintln!("Stand nicht gespeichert: {message}");
+        }
     }
 
     /// Zeigt eine einzelne Datei, ohne sie zu importieren.
@@ -211,8 +367,9 @@ impl Window {
                             title: title.into_owned(),
                             source: Source { path, id: None },
                             pages,
+                            entry: None,
                         };
-                        this.play(vec![track], 0);
+                        this.play(vec![track], Position { song: 0, page: 0 });
                     }
                     Err(message) => show_toast(
                         &this.toasts,
@@ -223,8 +380,10 @@ impl Window {
         ));
     }
 
-    fn play(&self, tracks: Vec<Track>, start: usize) {
-        let navigation = Navigation::new(tracks.iter().map(|track| track.pages).collect(), start);
+    fn play(&self, tracks: Vec<Track>, start: Position) {
+        let pages = tracks.iter().map(|track| track.pages).collect();
+        let mut navigation = Navigation::new(pages, start.song);
+        navigation.open_page(start.page);
         if navigation.current().is_none() {
             return;
         }
@@ -232,11 +391,18 @@ impl Window {
         // Eine nur geöffnete Datei hat keinen Platz für Anmerkungen.
         let writable = tracks.iter().all(|track| track.source.id.is_some());
         self.tools.widget().set_visible(writable);
-        let (titles, sources) = tracks
+        let (playing, sources) = tracks
             .into_iter()
-            .map(|track| (track.title, track.source))
+            .map(|track| {
+                let playing = Playing {
+                    title: track.title,
+                    song: track.source.id,
+                    entry: track.entry,
+                };
+                (playing, track.source)
+            })
             .unzip();
-        self.titles.replace(titles);
+        self.playing.replace(playing);
         self.view.open(sources, navigation);
         self.show_bars(true);
         self.stack.set_visible_child_name(SCORE);
@@ -247,9 +413,11 @@ impl Window {
 
     fn close_score(&self) {
         self.view.close();
+        self.remember_place();
         self.stack.set_visible_child_name(LIBRARY);
         if !self.dev {
             self.window.unfullscreen();
+            self.window.maximize();
         }
     }
 
@@ -263,11 +431,11 @@ impl Window {
         let Some(at) = navigation.current() else {
             return;
         };
-        let titles = self.titles.borrow();
+        let playing = self.playing.borrow();
         let page = format!("Seite {} von {}", at.page + 1, navigation.page_count());
-        self.title.set_title(&titles[at.song]);
-        self.title.set_subtitle(&if titles.len() > 1 {
-            format!("Song {} von {} · {page}", at.song + 1, titles.len())
+        self.title.set_title(&playing[at.song].title);
+        self.title.set_subtitle(&if playing.len() > 1 {
+            format!("Song {} von {} · {page}", at.song + 1, playing.len())
         } else {
             page
         });
@@ -277,7 +445,7 @@ impl Window {
         ] {
             button.set_visible(target.is_some());
             if let Some(target) = target {
-                let title = &titles[target.song];
+                let title = &playing[target.song].title;
                 button.set_label(&if arrow_first {
                     format!("‹  {title}")
                 } else {

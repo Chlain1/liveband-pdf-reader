@@ -64,6 +64,7 @@ mod tests {
             position: at(page),
             viewport: Viewport { width, height: 100 },
             crop: None,
+            dark: false,
         }
     }
 

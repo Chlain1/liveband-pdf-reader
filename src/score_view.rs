@@ -103,6 +103,7 @@ impl Picture {
                 stride: image.stride,
                 origin: image.origin,
                 step,
+                dark: image.dark,
             };
             match ink.and_then(|ink| ink.sheet.compose(&pixels, area)) {
                 Some(pixels) => texture(&glib::Bytes::from_owned(pixels), width, height, width * 4),
@@ -189,7 +190,7 @@ impl Shown {
     }
 
     /// Bestellung für den scharfen Ausschnitt, wenn einer nötig ist.
-    fn wanted_detail(&self, viewport: Viewport) -> Option<PageKey> {
+    fn wanted_detail(&self, viewport: Viewport, dark: bool) -> Option<PageKey> {
         if self.grabbed.is_some() {
             return None;
         }
@@ -199,6 +200,7 @@ impl Shown {
             position: self.position,
             viewport,
             crop: Some(self.zoom.crop(size, viewport)?),
+            dark,
         })
     }
 
@@ -259,6 +261,10 @@ pub struct Inner {
     tool: Cell<Option<Tool>>,
     /// Der Stift, solange er als aufgesetzt gemeldet ist.
     pen: Cell<Option<(Tool, Contact)>>,
+    /// Der Stift zeichnet nicht.
+    locked: Cell<bool>,
+    /// Helle Noten auf schwarzem Grund.
+    dark: Cell<bool>,
     viewport: Cell<Viewport>,
     listener: RefCell<Option<Listener>>,
     log: Cell<bool>,
@@ -300,6 +306,12 @@ impl WidgetImpl for Inner {
         // In Gerätepixeln rechnen, damit die Seite 1:1 und scharf erscheint.
         let device_scale = self.obj().device_scale();
         let logical = |value: f64| (value / device_scale) as f32;
+        if shown.page.image.dark {
+            // Sonst leuchten die Ränder neben der Seite heller als sie selbst.
+            let (width, height) = (self.obj().width(), self.obj().height());
+            let all = graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
+            snapshot.append_color(&gdk::RGBA::BLACK, &all);
+        }
         // Nicht `append_scaled_texture`: Das rechnet bei 125 % und 150 % erst auf
         // logische Pixel herunter, und Notenlinien werden ungleichmäßig.
         shown.draw(self.viewport.get(), |texture, spot| {
@@ -347,6 +359,9 @@ impl ScoreView {
                     return;
                 }
                 view.finish_stroke();
+                if view.imp().locked.get() {
+                    return;
+                }
                 let turned_over = pen
                     .device_tool()
                     .is_some_and(|tool| tool.tool_type() == gdk::DeviceToolType::Eraser);
@@ -414,6 +429,18 @@ impl ScoreView {
 
     pub fn set_tool(&self, tool: Tool) {
         self.imp().tool.set(Some(tool));
+    }
+
+    /// Gesperrt zeichnet und radiert der Stift nicht.
+    pub fn set_locked(&self, locked: bool) {
+        self.finish_stroke();
+        self.imp().pen.set(None);
+        self.imp().locked.set(locked);
+    }
+
+    pub fn set_dark(&self, dark: bool) {
+        self.imp().dark.set(dark);
+        self.refresh();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -705,6 +732,7 @@ impl ScoreView {
             return Vec::new();
         }
         let navigation = self.navigation();
+        let dark = self.imp().dark.get();
         navigation
             .current()
             .into_iter()
@@ -713,6 +741,7 @@ impl ScoreView {
                 position,
                 viewport,
                 crop: None,
+                dark,
             })
             .collect()
     }
@@ -722,7 +751,7 @@ impl ScoreView {
         shown
             .as_ref()
             .filter(|shown| Some(shown.position) == self.navigation().current())?
-            .wanted_detail(self.imp().viewport.get())
+            .wanted_detail(self.imp().viewport.get(), self.imp().dark.get())
     }
 
     /// Gibt Überflüssiges frei, bestellt Fehlendes und zeigt, was da ist.
@@ -760,25 +789,27 @@ impl ScoreView {
         let Some(page) = imp.cache.borrow().get(position).cloned() else {
             return;
         };
-        let same_position = match imp.shown.borrow().as_ref() {
-            Some(shown) if Rc::ptr_eq(&shown.page.image, &page) => return,
-            Some(shown) => shown.position == position,
-            None => false,
-        };
-        // Dieselbe Seite in neuer Größe behält ihre Anmerkungen.
-        let ink = if same_position {
-            imp.shown.take().and_then(|shown| shown.ink)
-        } else {
-            self.finish_stroke();
-            // Auf der neuen Seite schreibt der Stift erst nach neuem Aufsetzen.
-            imp.pen.set(None);
-            self.load_ink(position, &page).unwrap_or_else(|message| {
-                self.emit(Notice::Failed(format!(
-                    "Anmerkungen lassen sich nicht laden: {message}"
-                )));
-                None
-            })
-        };
+        if let Some(shown) = imp.shown.borrow_mut().as_mut()
+            && shown.position == position
+        {
+            if !Rc::ptr_eq(&shown.page.image, &page) {
+                // Dieselbe Seite in neuer Größe oder Farbe behält Anmerkungen
+                // und Ausschnitt.
+                shown.detail.take_if(|(key, _)| key.dark != page.dark);
+                shown.page = Picture::new(page);
+                self.queue_draw();
+            }
+            return;
+        }
+        self.finish_stroke();
+        // Auf der neuen Seite schreibt der Stift erst nach neuem Aufsetzen.
+        imp.pen.set(None);
+        let ink = self.load_ink(position, &page).unwrap_or_else(|message| {
+            self.emit(Notice::Failed(format!(
+                "Anmerkungen lassen sich nicht laden: {message}"
+            )));
+            None
+        });
         // Jede neue Seite ist zuerst ganz zu sehen.
         imp.shown.replace(Some(Shown {
             position,

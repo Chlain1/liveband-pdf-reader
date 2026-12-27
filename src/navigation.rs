@@ -83,6 +83,15 @@ impl Navigation {
         target.is_some()
     }
 
+    /// Schlägt im aktuellen Song diese Seite auf, wenn es sie gibt.
+    pub fn open_page(&mut self, page: usize) {
+        if page < self.page_count()
+            && let Some(at) = &mut self.current
+        {
+            at.page = page;
+        }
+    }
+
     fn first_page_from(&self, song: usize) -> Option<Position> {
         let song = (song..self.pages.len()).find(|song| self.pages[*song] > 0)?;
         Some(Position { song, page: 0 })
@@ -156,11 +165,21 @@ mod tests {
 
     #[test]
     fn nothing_open() {
-        for nav in [Navigation::default(), Navigation::new(vec![], 0)] {
+        for mut nav in [Navigation::default(), Navigation::new(vec![], 0)] {
+            nav.open_page(0);
             assert_eq!(nav.current(), None);
             assert_eq!(nav.upcoming(), None);
             assert_eq!(nav.preceding(), None);
             assert_eq!(nav.page_count(), 0);
         }
+    }
+
+    #[test]
+    fn opens_only_existing_pages() {
+        let mut nav = Navigation::new(vec![2, 3], 1);
+        nav.open_page(2);
+        assert_eq!(nav.current(), at(1, 2));
+        nav.open_page(3);
+        assert_eq!(nav.current(), at(1, 2));
     }
 }

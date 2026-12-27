@@ -1,4 +1,4 @@
-//! Werkzeuge zum Beschriften: Farben, Textmarker, Radierer, Rückgängig.
+//! Werkzeuge zum Beschriften: Farben, Textmarker, Radierer, Rückgängig, Sperre.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -6,18 +6,20 @@ use std::rc::Rc;
 use gtk::{gdk, glib, prelude::*};
 
 use crate::annotations::{Layer, Tool, Width};
-use crate::library_view::{TOUCH, icon_button};
+use crate::library_view::{TOUCH, icon_button, switch_button};
 use crate::score_view::ScoreView;
 
 pub struct ToolBar {
     widget: gtk::Box,
+    /// Alles, was bei gesperrtem Zeichnen verschwindet.
+    tools: gtk::Box,
     undo: gtk::Button,
 }
 
 impl ToolBar {
     pub fn new(view: &ScoreView) -> Self {
         load_css();
-        let widget = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         // Farbe und Stärke des Stifts, auch solange Marker oder Radierer dran sind.
         let pen = Rc::new(Cell::new((Layer::Red, Width::Medium)));
         let widths = width_button(view, &pen);
@@ -40,7 +42,7 @@ impl ToolBar {
             });
             // Das erste Werkzeug ist gewählt.
             button.set_active(group.is_none());
-            widget.append(&button);
+            tools.append(&button);
             group.get_or_insert(button);
         };
         for (layer, name) in [
@@ -85,7 +87,7 @@ impl ToolBar {
             );
             add(name, content, Box::new(choose));
         }
-        widget.append(&widths);
+        tools.append(&widths);
 
         let undo = icon_button("edit-undo-symbolic", "Rückgängig");
         undo.set_sensitive(false);
@@ -95,12 +97,37 @@ impl ToolBar {
                 view.undo();
             }
         });
-        widget.append(&undo);
-        Self { widget, undo }
+        tools.append(&undo);
+
+        let widget = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        widget.append(&tools);
+        widget.append(&switch_button(
+            "changes-prevent-symbolic",
+            "Zeichnen sperren",
+            "win.locked",
+        ));
+        Self {
+            widget,
+            tools,
+            undo,
+        }
     }
 
     pub fn widget(&self) -> &gtk::Box {
         &self.widget
+    }
+
+    pub fn set_locked(&self, locked: bool) {
+        self.tools.set_visible(!locked);
+    }
+
+    /// Zeigt die Farben so, wie sie auf den Noten aussehen.
+    pub fn set_dark(&self, dark: bool) {
+        if dark {
+            self.tools.add_css_class("on-dark");
+        } else {
+            self.tools.remove_css_class("on-dark");
+        }
     }
 
     pub fn set_can_undo(&self, can_undo: bool) {
@@ -194,9 +221,12 @@ fn load_css() {
     "
     .to_owned();
     for layer in Layer::ALL {
-        let [red, green, blue] = layer.color();
         let class = class(layer);
-        css += &format!(".{class} {{ background-color: rgb({red}, {green}, {blue}); }}");
+        for (place, [red, green, blue]) in
+            [("", layer.color()), (".on-dark ", layer.color_on_dark())]
+        {
+            css += &format!("{place}.{class} {{ background-color: rgb({red}, {green}, {blue}); }}");
+        }
     }
     let provider = gtk::CssProvider::new();
     provider.load_from_string(&css);
