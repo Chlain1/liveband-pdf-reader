@@ -11,6 +11,10 @@ use crate::library::{self, Direction, Library, Song};
 
 const SONGS: &str = "songs";
 const SETLISTS: &str = "setlists";
+/// Antworten der Dialoge.
+const CANCEL: &str = "cancel";
+const CONFIRM: &str = "confirm";
+const DELETE: &str = "delete";
 /// Kleinstes Maß für Touch-Ziele.
 pub const TOUCH: i32 = 44;
 
@@ -181,10 +185,18 @@ impl LibraryView {
         let artist = adw::EntryRow::builder().title("Interpret").build();
         artist.set_text(&song.artist);
         let id = song.id;
+        let delete = glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[strong]
+            song,
+            move || this.ask_delete_song(&song)
+        );
         self.ask(
             "Song bearbeiten",
             "Speichern",
             &[&title, &artist],
+            Some(Box::new(delete)),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -195,6 +207,34 @@ impl LibraryView {
                             .update_song(id, values[0].trim(), values[1].trim());
                     this.check(result);
                     this.refresh_songs();
+                }
+            ),
+        );
+    }
+
+    fn ask_delete_song(self: &Rc<Self>, song: &Song) {
+        let setlists = self.library.borrow().setlists_with(song.id);
+        let Some(setlists) = self.check(setlists) else {
+            return;
+        };
+        let copy = "Die Kopie in der App wird gelöscht, dein Original-PDF bleibt.";
+        let body = match setlists {
+            0 => copy.to_owned(),
+            1 => format!("Der Song verschwindet auch aus 1 Setlist. {copy}"),
+            count => format!("Der Song verschwindet auch aus {count} Setlists. {copy}"),
+        };
+        let id = song.id;
+        self.confirm_delete(
+            &song.title,
+            &body,
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || {
+                    let result = this.library.borrow_mut().delete_song(id);
+                    this.check(result);
+                    this.refresh_songs();
+                    this.refresh_setlists();
                 }
             ),
         );
@@ -284,6 +324,7 @@ impl LibraryView {
             "Neue Setlist",
             "Anlegen",
             &[&name],
+            None,
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -306,8 +347,10 @@ impl LibraryView {
         let header = adw::HeaderBar::new();
         let play = icon_button("media-playback-start-symbolic", "Von vorn spielen");
         let add = icon_button("list-add-symbolic", "Songs hinzufügen");
+        let delete = icon_button("user-trash-symbolic", "Setlist löschen");
         header.pack_end(&play);
         header.pack_end(&add);
+        header.pack_end(&delete);
         let view = adw::ToolbarView::builder().content(&content).build();
         view.add_top_bar(&header);
 
@@ -330,8 +373,32 @@ impl LibraryView {
             page,
             move |_| this.pick_songs(&page)
         ));
+        let title = name.to_owned();
+        delete.connect_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| this.ask_delete_setlist(id, &title)
+        ));
         self.refresh_entries(&page);
         self.navigation.push(&adw::NavigationPage::new(&view, name));
+    }
+
+    fn ask_delete_setlist(self: &Rc<Self>, id: i64, name: &str) {
+        self.confirm_delete(
+            name,
+            "Die Songs bleiben in der Bibliothek.",
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || {
+                    let result = this.library.borrow_mut().delete_setlist(id);
+                    if this.check(result).is_some() {
+                        // Zurück zur Übersicht, die sich dabei aktualisiert.
+                        this.navigation.pop();
+                    }
+                }
+            ),
+        );
     }
 
     fn refresh_entries(self: &Rc<Self>, page: &Rc<SetlistPage>) {
@@ -436,15 +503,30 @@ impl LibraryView {
             .present(Some(&self.navigation));
     }
 
-    /// Dialog mit Textfeldern. Das erste darf nicht leer sein.
+    /// Rückfrage vor dem Löschen. Eingabetaste und Schließen brechen ab.
+    fn confirm_delete(&self, name: &str, body: &str, done: impl Fn() + 'static) {
+        let dialog = adw::AlertDialog::builder()
+            .heading(format!("„{name}“ löschen?"))
+            .body(body)
+            .default_response(CANCEL)
+            .close_response(CANCEL)
+            .build();
+        dialog.add_responses(&[(CANCEL, "Abbrechen"), (DELETE, "Löschen")]);
+        dialog.set_response_appearance(DELETE, adw::ResponseAppearance::Destructive);
+        dialog.connect_response(Some(DELETE), move |_, _| done());
+        dialog.present(Some(&self.navigation));
+    }
+
+    /// Dialog mit Textfeldern. Das erste darf nicht leer sein. Mit `delete`
+    /// gibt es zusätzlich einen Knopf zum Löschen.
     fn ask(
         &self,
         heading: &str,
         confirm: &str,
         fields: &[&adw::EntryRow],
+        delete: Option<Box<dyn Fn()>>,
         done: impl Fn(Vec<glib::GString>) + 'static,
     ) {
-        const CONFIRM: &str = "confirm";
         let list = boxed_list();
         for field in fields {
             field.set_activates_default(true);
@@ -454,9 +536,14 @@ impl LibraryView {
             .heading(heading)
             .extra_child(&list)
             .default_response(CONFIRM)
-            .close_response("cancel")
+            .close_response(CANCEL)
             .build();
-        dialog.add_responses(&[("cancel", "Abbrechen"), (CONFIRM, confirm)]);
+        if let Some(delete) = delete {
+            dialog.add_response(DELETE, "Löschen");
+            dialog.set_response_appearance(DELETE, adw::ResponseAppearance::Destructive);
+            dialog.connect_response(Some(DELETE), move |_, _| delete());
+        }
+        dialog.add_responses(&[(CANCEL, "Abbrechen"), (CONFIRM, confirm)]);
         dialog.set_response_appearance(CONFIRM, adw::ResponseAppearance::Suggested);
 
         let filled = |field: &adw::EntryRow| !field.text().trim().is_empty();

@@ -1,6 +1,7 @@
 //! Songs und Setlists in SQLite, die PDFs als Kopien im Datenordner.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -165,6 +166,36 @@ impl Library {
         )
     }
 
+    /// Löscht den Song samt PDF-Kopie und nimmt ihn aus allen Setlists.
+    pub fn delete_song(&mut self, id: i64) -> Result<()> {
+        let transaction = self.db.transaction().map_err(text)?;
+        transaction
+            .execute("DELETE FROM setlist_entries WHERE song_id = ?1", [id])
+            .map_err(text)?;
+        transaction
+            .execute("DELETE FROM songs WHERE id = ?1", [id])
+            .map_err(text)?;
+        transaction.commit().map_err(text)?;
+        // Erst der Eintrag, dann die Datei: Kein Eintrag ohne PDF.
+        match fs::remove_file(self.pdf(id)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(text(error)),
+            _ => Ok(()),
+        }
+    }
+
+    /// In so vielen Setlists kommt der Song vor.
+    pub fn setlists_with(&self, song: i64) -> Result<usize> {
+        let count: i64 = self
+            .db
+            .query_row(
+                "SELECT count(DISTINCT setlist_id) FROM setlist_entries WHERE song_id = ?1",
+                [song],
+                |row| row.get(0),
+            )
+            .map_err(text)?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
     pub fn setlists(&self) -> Result<Vec<Setlist>> {
         self.query(
             "SELECT id, name, (SELECT count(*) FROM setlist_entries WHERE setlist_id = setlists.id)
@@ -182,6 +213,18 @@ impl Library {
 
     pub fn create_setlist(&self, name: &str) -> Result<()> {
         self.execute("INSERT INTO setlists (name) VALUES (?1)", [name])
+    }
+
+    /// Löscht die Setlist. Ihre Songs bleiben in der Bibliothek.
+    pub fn delete_setlist(&mut self, id: i64) -> Result<()> {
+        let transaction = self.db.transaction().map_err(text)?;
+        transaction
+            .execute("DELETE FROM setlist_entries WHERE setlist_id = ?1", [id])
+            .map_err(text)?;
+        transaction
+            .execute("DELETE FROM setlists WHERE id = ?1", [id])
+            .map_err(text)?;
+        transaction.commit().map_err(text)
     }
 
     pub fn entries(&self, setlist: i64) -> Result<Vec<Entry>> {
@@ -421,6 +464,67 @@ mod tests {
         library.add_entry(list, songs[1].id).unwrap();
         assert_eq!(titles(&library, list), ["C", "B", "A", "B"]);
         assert_eq!(titles(&library, other), ["C"]);
+    }
+
+    #[test]
+    fn deleting_a_song_removes_file_and_entries() {
+        let folder = Folder::new("delete-song");
+        let mut library = with_songs(&folder, &["A", "B"]);
+        library.create_setlist("Eins").unwrap();
+        library.create_setlist("Zwei").unwrap();
+        let songs = library.songs().unwrap();
+        let (a, b) = (&songs[0], &songs[1]);
+        let lists = library.setlists().unwrap();
+        for (list, song) in [(0, a), (0, b), (0, a), (1, a)] {
+            library.add_entry(lists[list].id, song.id).unwrap();
+        }
+        assert_eq!(library.setlists_with(a.id), Ok(2));
+        assert_eq!(library.setlists_with(b.id), Ok(1));
+
+        library.delete_song(a.id).unwrap();
+        assert_eq!(library.songs().unwrap(), std::slice::from_ref(b));
+        assert_eq!(titles(&library, lists[0].id), ["B"]);
+        assert!(titles(&library, lists[1].id).is_empty());
+        assert!(!library.path(a).exists());
+        assert!(library.path(b).exists());
+        // Das Original gehört nicht der App.
+        assert!(folder.0.join("A.pdf").exists());
+
+        // Eine schon fehlende Kopie darf das Löschen nicht verhindern.
+        fs::remove_file(library.path(b)).unwrap();
+        library.delete_song(b.id).unwrap();
+        assert!(library.songs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ids_of_deleted_songs_are_not_reused() {
+        let folder = Folder::new("reuse");
+        let mut library = with_songs(&folder, &["A"]);
+        let old = library.songs().unwrap()[0].id;
+        library.delete_song(old).unwrap();
+        let import = prepare_import(&folder.pdf("B.pdf", 2), library.folder()).unwrap();
+        library.add(import).unwrap();
+        assert_ne!(library.songs().unwrap()[0].id, old);
+    }
+
+    #[test]
+    fn deleting_a_setlist_keeps_songs() {
+        let folder = Folder::new("delete-setlist");
+        let mut library = with_songs(&folder, &["A"]);
+        library.create_setlist("Bleibt").unwrap();
+        library.create_setlist("Weg").unwrap();
+        let song = library.songs().unwrap()[0].clone();
+        let lists = library.setlists().unwrap();
+        let (gone, kept) = (lists[0].id, lists[1].id);
+        library.add_entry(gone, song.id).unwrap();
+        library.add_entry(kept, song.id).unwrap();
+
+        library.delete_setlist(gone).unwrap();
+        let lists = library.setlists().unwrap();
+        assert_eq!(lists.len(), 1);
+        assert_eq!((lists[0].name.as_str(), lists[0].songs), ("Bleibt", 1));
+        assert!(library.entries(gone).unwrap().is_empty());
+        assert!(library.path(&song).exists());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
+use gtk::{gdk, glib, graphene, prelude::*, subclass::prelude::*};
 
 use crate::navigation::{Navigation, Position};
 use crate::page_cache::PageCache;
@@ -70,21 +70,18 @@ impl WidgetImpl for Inner {
         let viewport = self.viewport.get();
         let (width, height) = (f64::from(texture.width()), f64::from(texture.height()));
         let (max_width, max_height) = (f64::from(viewport.width), f64::from(viewport.height));
-        let fit = (max_width / width).min(max_height / height);
         // Nur Seiten in alter Größe werden bis zum Neurendern skaliert.
-        let exact = width as i32 == viewport.width || height as i32 == viewport.height;
-        let (fit, filter) = if exact && fit >= 1.0 {
-            (1.0, gsk::ScalingFilter::Nearest)
-        } else {
-            (fit, gsk::ScalingFilter::Linear)
-        };
+        let exact = width == max_width || height == max_height;
+        let fit = (max_width / width).min(max_height / height);
+        let fit = if exact && fit >= 1.0 { 1.0 } else { fit };
         let (width, height) = (width * fit, height * fit);
         let x = ((max_width - width) / 2.0).floor();
         let y = ((max_height - height) / 2.0).floor();
         let logical = |value: f64| (value / device_scale) as f32;
-        snapshot.append_scaled_texture(
+        // Nicht `append_scaled_texture`: Das rechnet bei 125 % und 150 % erst auf
+        // logische Pixel herunter, und Notenlinien werden ungleichmäßig.
+        snapshot.append_texture(
             texture,
-            filter,
             &graphene::Rect::new(logical(x), logical(y), logical(width), logical(height)),
         );
     }
