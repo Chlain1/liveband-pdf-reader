@@ -332,6 +332,7 @@ impl Window {
             ),
         );
         this.add_keys();
+        this.hold_still();
         this
     }
 
@@ -757,6 +758,36 @@ impl Window {
         if turned {
             self.show_bars(false);
         }
+    }
+
+    /// Neben einem Dialog ließe sich sonst das Fenster verschieben. Wer dort die
+    /// Bildschirmtastatur hochwischt, zöge die App aus dem Vollbild.
+    fn hold_still(&self) {
+        const HELD: &str = "beside-dialog";
+        self.window.connect_visible_dialog_notify(|window| {
+            let Some(dialog) = window.visible_dialog() else {
+                return;
+            };
+            // Die Fläche daneben liegt bei einem Vorfahren des Inhalts.
+            let mut inner = dialog.child();
+            while let Some(widget) = inner.filter(|widget| !widget.is::<adw::Dialog>()) {
+                let parent = widget.parent();
+                let mut child = parent.as_ref().and_then(gtk::Widget::first_child);
+                while let Some(beside) = child {
+                    child = beside.next_sibling();
+                    if beside.is::<gtk::WindowHandle>() && beside.widget_name() != HELD {
+                        beside.set_widget_name(HELD);
+                        let drag = gtk::GestureDrag::new();
+                        drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+                        drag.connect_drag_begin(|drag, _, _| {
+                            drag.set_state(gtk::EventSequenceState::Claimed);
+                        });
+                        beside.add_controller(drag);
+                    }
+                }
+                inner = parent;
+            }
+        });
     }
 
     fn add_keys(self: &Rc<Self>) {

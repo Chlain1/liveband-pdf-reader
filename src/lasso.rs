@@ -9,6 +9,8 @@ use crate::annotations::Area;
 
 /// Ab dieser Deckung ist Tinte auf der Seite zu sehen.
 const VISIBLE: u8 = 128;
+/// So nah in Maskenpixeln gehören Buchstaben zu einem Wort, auf A4 gut ein Millimeter.
+const NEAR: usize = 6;
 
 /// Die Fläche in einer Schlinge.
 pub struct Loop {
@@ -77,36 +79,63 @@ impl Loop {
             .filter(|at| ink[*at] > 0)
     }
 
-    /// Zusammenhängende Tinte, die mindestens zur Hälfte in der Schlinge liegt.
+    /// Zusammenhängende Tinte, die mindestens zur Hälfte in der Schlinge liegt. Was
+    /// dicht beieinander steht, wie die Buchstaben eines Akkords, zählt auch
+    /// gemeinsam.
     pub fn whole(&self, ink: &[u8], width: usize) -> Vec<usize> {
-        let height = ink.len() / width;
+        let around = |at: usize, reach: usize| {
+            let (x, y) = (at % width, at / width);
+            let columns = x.saturating_sub(reach)..(x + reach + 1).min(width);
+            (y.saturating_sub(reach)..(y + reach + 1).min(ink.len() / width))
+                .flat_map(move |y| columns.clone().map(move |x| y * width + x))
+        };
+        let half = |within: usize, all: usize| within * 2 >= all;
         let mut seen = vec![false; ink.len()];
         let mut found = Vec::new();
         for start in self.inked(ink, width) {
-            if std::mem::replace(&mut seen[start], true) {
-                continue;
-            }
-            // Der neue Teil von `found` ist zugleich die Warteschlange.
-            let first = found.len();
-            found.push(start);
-            let (mut next, mut within, mut visible) = (first, 0, false);
-            while let Some(&at) = found.get(next) {
-                next += 1;
-                let (x, y) = (at % width, at / width);
-                within += usize::from(self.has(x, y));
-                visible |= ink[at] >= VISIBLE;
-                for y in y.saturating_sub(1)..(y + 2).min(height) {
-                    for x in x.saturating_sub(1)..(x + 2).min(width) {
-                        let near = y * width + x;
-                        if ink[near] > 0 && !std::mem::replace(&mut seen[near], true) {
-                            found.push(near);
+            // Ein Stück nach dem anderen, bis nichts mehr in der Nähe ist.
+            let (mut group, mut within) = (Vec::new(), 0);
+            let mut single = Vec::new();
+            let mut starts = vec![start];
+            while let Some(start) = starts.pop() {
+                if std::mem::replace(&mut seen[start], true) {
+                    continue;
+                }
+                // `piece` ist zugleich die Warteschlange.
+                let mut piece = vec![start];
+                let (mut next, mut inside) = (0, 0);
+                let mut edge = Vec::new();
+                while let Some(&at) = piece.get(next) {
+                    next += 1;
+                    inside += usize::from(self.has(at % width, at / width));
+                    let mut inner = true;
+                    for near in around(at, 1) {
+                        if ink[near] == 0 {
+                            inner = false;
+                        } else if !std::mem::replace(&mut seen[near], true) {
+                            piece.push(near);
                         }
                     }
+                    if !inner {
+                        edge.push(at);
+                    }
                 }
+                if piece.iter().all(|at| ink[*at] < VISIBLE) {
+                    continue;
+                }
+                let near = edge.into_iter().flat_map(|at| around(at, NEAR));
+                starts.extend(near.filter(|at| ink[*at] > 0 && !seen[*at]));
+                if half(inside, piece.len()) {
+                    single.extend_from_slice(&piece);
+                }
+                within += inside;
+                group.append(&mut piece);
             }
-            if !visible || within * 2 < found.len() - first {
-                found.truncate(first);
-            }
+            found.append(if half(within, group.len()) {
+                &mut group
+            } else {
+                &mut single
+            });
         }
         found
     }
@@ -202,5 +231,43 @@ mod tests {
         let area = Loop::new(&square(0.0, 0.0, 20.0, 10.0), PAGE).unwrap();
         assert!(area.whole(&ink, PAGE.right).is_empty());
         assert!(area.part(&ink, PAGE.right).is_empty());
+    }
+
+    #[test]
+    fn letters_belong_together() {
+        let letter = |left| Area {
+            left,
+            top: 4,
+            right: left + 2,
+            bottom: 6,
+        };
+        let word = ink(&[letter(1), letter(5), letter(9)]);
+        // Zwei von drei Buchstaben sind mehr als die Hälfte, einer ist es nicht.
+        let most = Loop::new(&square(0.0, 3.0, 8.0, 7.0), PAGE).unwrap();
+        assert_eq!(most.whole(&word, PAGE.right).len(), 12);
+        let last = Loop::new(&square(8.0, 3.0, 12.0, 7.0), PAGE).unwrap();
+        assert_eq!(last.whole(&word, PAGE.right).len(), 4);
+        // Mit Abstand sind es zwei Wörter.
+        let words = ink(&[letter(1), letter(3 + NEAR + 1)]);
+        let first = Loop::new(&square(0.0, 3.0, 4.0, 7.0), PAGE).unwrap();
+        assert_eq!(first.whole(&words, PAGE.right).len(), 4);
+    }
+
+    #[test]
+    fn long_line_nearby_stays() {
+        let sign = Area {
+            left: 1,
+            top: 1,
+            right: 3,
+            bottom: 3,
+        };
+        let line = Area {
+            left: 0,
+            top: 5,
+            right: 20,
+            bottom: 6,
+        };
+        let lasso = Loop::new(&square(0.0, 0.0, 4.0, 6.0), PAGE).unwrap();
+        assert_eq!(lasso.whole(&ink(&[sign, line]), PAGE.right).len(), 4);
     }
 }

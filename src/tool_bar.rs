@@ -4,7 +4,8 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use gtk::{gdk, glib, prelude::*};
+use adw::prelude::*;
+use gtk::{gdk, glib};
 
 use crate::annotations::{Layer, Tool, Width};
 use crate::library_view::{TOUCH, icon_button, switch_button};
@@ -28,6 +29,8 @@ struct Choice {
     layer: Cell<Layer>,
     width: Cell<Width>,
     stamp: RefCell<Stamp>,
+    /// Gilt wieder, sobald das Textfeld leer ist.
+    sign: Cell<Sign>,
     /// Es wird gestempelt statt geschrieben.
     stamping: Cell<bool>,
 }
@@ -42,6 +45,17 @@ impl Choice {
     fn stamp(&self) {
         self.stamping.set(true);
         self.apply();
+    }
+
+    /// Stempelt ab jetzt diesen Text, ohne Text das letzte Zeichen.
+    fn stamp_text(&self, text: &str) {
+        let text = text.trim();
+        self.stamp.replace(if text.is_empty() {
+            Stamp::Sign(self.sign.get())
+        } else {
+            Stamp::Text(text.to_owned())
+        });
+        self.stamp();
     }
 
     fn apply(&self) {
@@ -67,6 +81,7 @@ impl ToolBar {
             layer: Cell::new(Layer::Red),
             width: Cell::new(Width::Medium),
             stamp: RefCell::new(Stamp::Sign(Sign::Breath)),
+            sign: Cell::new(Sign::Breath),
             stamping: Cell::new(false),
         });
         let widths = width_button(&choice);
@@ -145,15 +160,9 @@ impl ToolBar {
                 }
             )),
         );
-        let stamps = stamp_popover(&choice);
-        stamps.set_parent(&stamp);
-        stamp.connect_destroy(glib::clone!(
-            #[weak]
-            stamps,
-            move |_| stamps.unparent()
-        ));
-        // Jedes Tippen klappt die Auswahl auf, auch wenn schon gestempelt wird.
-        stamp.connect_clicked(move |_| stamps.popup());
+        let stamps = stamp_dialog(&choice);
+        // Jedes Tippen öffnet die Auswahl, auch wenn schon gestempelt wird.
+        stamp.connect_clicked(move |stamp| stamps.present(Some(stamp)));
         add(
             "Auswählen",
             loop_picture().upcast(),
@@ -246,28 +255,21 @@ fn swatch(layer: Layer) -> gtk::Box {
 }
 
 /// Auswahl der Stempel: eigener Text, Bausteine für Akkorde und fertige Zeichen.
-fn stamp_popover(choice: &Rc<Choice>) -> gtk::Popover {
+fn stamp_dialog(choice: &Rc<Choice>) -> adw::Dialog {
     const COLUMNS: usize = 8;
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(6)
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(6)
-        .margin_end(6)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
         .build();
-    let popover = gtk::Popover::builder().child(&content).build();
-    let choose = Rc::new(glib::clone!(
-        #[strong]
-        choice,
-        #[weak]
-        popover,
-        move |stamp| {
-            choice.stamp.replace(stamp);
-            choice.stamp();
-            popover.popdown();
-        }
-    ));
+    let view = adw::ToolbarView::builder().content(&content).build();
+    view.add_top_bar(&adw::HeaderBar::new());
+    let dialog = adw::Dialog::builder()
+        .title("Text und Zeichen")
+        .child(&view)
+        .build();
 
     let entry = gtk::Entry::builder()
         .placeholder_text("Text oder Akkord")
@@ -281,29 +283,32 @@ fn stamp_popover(choice: &Rc<Choice>) -> gtk::Popover {
     let accept = icon_button("object-select-symbolic", "Diesen Text stempeln");
     accept.add_css_class("suggested-action");
     accept.set_sensitive(false);
+    // Gilt sofort, auch wenn der Dialog ohne den Haken zugeht.
     entry.connect_changed(glib::clone!(
         #[weak]
         accept,
-        move |entry| accept.set_sensitive(!entry.text().trim().is_empty())
-    ));
-    let use_text = Rc::new(glib::clone!(
-        #[weak]
-        entry,
         #[strong]
-        choose,
-        move || {
-            let text = entry.text().trim().to_owned();
-            if !text.is_empty() {
-                choose(Stamp::Text(text));
-            }
+        choice,
+        move |entry| {
+            let text = entry.text();
+            accept.set_sensitive(!text.trim().is_empty());
+            choice.stamp_text(&text);
         }
     ));
     accept.connect_clicked(glib::clone!(
-        #[strong]
-        use_text,
-        move |_| use_text()
+        #[weak]
+        dialog,
+        move |_| {
+            dialog.close();
+        }
     ));
-    entry.connect_activate(move |_| use_text());
+    entry.connect_activate(glib::clone!(
+        #[weak]
+        dialog,
+        move |_| {
+            dialog.close();
+        }
+    ));
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     line.append(&entry);
     line.append(&accept);
@@ -345,18 +350,23 @@ fn stamp_popover(choice: &Rc<Choice>) -> gtk::Popover {
         let button = add(parts.len() + index, picture(sign).upcast_ref(), sign.name());
         button.connect_clicked(glib::clone!(
             #[strong]
-            choose,
-            move |_| choose(Stamp::Sign(sign))
+            choice,
+            #[weak]
+            entry,
+            #[weak]
+            dialog,
+            move |_| {
+                choice.sign.set(sign);
+                entry.set_text("");
+                choice.stamp_text("");
+                dialog.close();
+            }
         ));
     }
     content.append(&grid);
     // Nicht ins Textfeld, sonst käme jedes Mal die Bildschirmtastatur.
-    popover.connect_show(move |_| {
-        if let Some(first) = grid.child_at(0, 0) {
-            first.grab_focus();
-        }
-    });
-    popover
+    dialog.set_focus(grid.child_at(0, 0).as_ref());
+    dialog
 }
 
 /// Das Zeichen als Bild auf einem Knopf.

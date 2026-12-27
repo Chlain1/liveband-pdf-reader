@@ -60,12 +60,14 @@ Auswählen, Stiftstärke und Rückgängig (10 Schritte, bis zum Umblättern). An
 speichert die App von selbst.
 
 - **Text und Zeichen:** Akkord zusammentippen, eigenen Text schreiben oder ein
-  Zeichen wählen, zum Beispiel Atemzeichen oder Fermate. Dann mit dem Stift auf
-  die Stelle tippen und vor dem Absetzen zurechtschieben. Farbe und Größe kommen
-  von der letzten Farbe und der Stiftstärke.
+  Zeichen wählen, zum Beispiel Atemzeichen oder Fermate. Gestempelt wird, was
+  zuletzt gewählt oder getippt wurde. Dann mit dem Stift auf die Stelle tippen und
+  vor dem Absetzen zurechtschieben. Farbe und Größe kommen von der letzten Farbe
+  und der Stiftstärke.
 - **Auswählen** (Schlinge): Zeichen, Text oder Handschrift mit dem Stift
   einkreisen. Im blauen Rahmen ziehen verschiebt alles darin, der Knopf „Löschen“
-  daneben entfernt es. Was zur Hälfte eingekreist ist, kommt ganz mit.
+  daneben entfernt es. Was zur Hälfte eingekreist ist, kommt ganz mit. Eng
+  stehende Buchstaben wie bei einem Akkord zählen als ein Stück.
 - **Zwei Seiten:** Im Querformat stehen zwei Seiten eines Songs nebeneinander.
 - **Halbe Seiten blättern** (Menü mit den drei Punkten): Oben steht schon die
   nächste Seite, unten noch der Rest der aktuellen. Im Querformat wechselt zuerst
