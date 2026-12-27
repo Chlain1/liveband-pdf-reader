@@ -4,6 +4,9 @@ Noten-App für ein Linux-Tablet mit GNOME: PDFs verwalten, mit dem Stift
 beschriften und auf der Bühne mit den Pfeiltasten durchblättern. Alles läuft
 offline, die Original-PDFs bleiben unverändert.
 
+> **Hinweis:** Getestet ist die App nur auf Arch Linux mit GNOME. Auf anderen
+> Distributionen und Desktops kann sie laufen, geprüft ist das aber nicht.
+
 ## Installation
 
 Für Arch Linux:
@@ -21,7 +24,7 @@ Starter „Noten“ im Anwendungsmenü an. Zum Aktualisieren:
 git pull && ./install.sh
 ```
 
-Auf anderen Distributionen genügt `cargo build --release`. Nötig sind Rust ab
+Auf anderen Distributionen sollte `cargo build --release` genügen. Nötig sind Rust ab
 1.92, GTK ab 4.14, libadwaita ab 1.5 (besser ab 1.6.3), Poppler (GLib) und SQLite.
 
 ## Bedienung
