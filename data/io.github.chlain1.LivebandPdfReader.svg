@@ -5,10 +5,10 @@
   <!-- Textmarker -->
   <path d="M22 70h84v22H22z" fill="#f8e45c"/>
   <path d="M22 34h84M22 48h84M22 62h84M22 76h84M22 90h84" stroke="#c0bfbc" stroke-width="2.5"/>
-  <!-- Zwei verbundene Achtel -->
+  <!-- Zwei verbundene Achtel, im Violinschlüssel E und G -->
   <g fill="#241f31">
-    <ellipse cx="42" cy="88" rx="12.5" ry="9.5" transform="rotate(-20 42 88)"/>
-    <ellipse cx="82" cy="78" rx="12.5" ry="9.5" transform="rotate(-20 82 78)"/>
-    <path d="M47.5 36 94 25v52h-6V42L53.5 50v36h-6z"/>
+    <ellipse cx="42" cy="90" rx="12" ry="8.5" transform="rotate(-20 42 90)"/>
+    <ellipse cx="82.5" cy="76" rx="12" ry="8.5" transform="rotate(-20 82.5 76)"/>
+    <path d="M47.5 36 94 25v49h-6V42L53.5 50v38h-6z"/>
   </g>
 </svg>
