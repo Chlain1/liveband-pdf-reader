@@ -24,10 +24,17 @@ pub enum Layer {
     Red = 1,
     Blue = 2,
     Green = 3,
+    Black = 4,
 }
 
 impl Layer {
-    pub const ALL: [Self; 4] = [Self::Marker, Self::Red, Self::Blue, Self::Green];
+    pub const ALL: [Self; 5] = [
+        Self::Marker,
+        Self::Red,
+        Self::Blue,
+        Self::Green,
+        Self::Black,
+    ];
 
     pub fn from_number(number: i64) -> Option<Self> {
         Self::ALL.into_iter().find(|layer| *layer as i64 == number)
@@ -40,23 +47,45 @@ impl Layer {
             Self::Red => [214, 26, 38],
             Self::Blue => [22, 88, 214],
             Self::Green => [20, 134, 62],
+            Self::Black => [0, 0, 0],
         }
     }
 }
 
+/// Stärke der Farbstifte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Width {
+    Fine,
+    Medium,
+    Bold,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
-    Paint(Layer),
+    Pen(Layer, Width),
+    Marker,
     Eraser,
 }
 
 impl Tool {
     /// Halbe Strichbreite in Maskenpixeln, auf A4 sind 5,4 davon ein Millimeter.
     fn radius(self, pressure: f64) -> f32 {
+        let pressure = pressure.clamp(0.0, 1.0) as f32;
         match self {
-            Self::Paint(Layer::Marker) => 13.0,
-            Self::Paint(_) => 0.9 + 2.2 * pressure.clamp(0.0, 1.0) as f32,
+            Self::Pen(_, Width::Fine) => 0.9 + 0.9 * pressure,
+            Self::Pen(_, Width::Medium) => 0.9 + 2.2 * pressure,
+            Self::Pen(_, Width::Bold) => 1.8 + 4.2 * pressure,
+            Self::Marker => 13.0,
             Self::Eraser => 16.0,
+        }
+    }
+
+    /// `None`: Das Werkzeug wirkt auf alle Ebenen.
+    fn layer(self) -> Option<Layer> {
+        match self {
+            Self::Pen(layer, _) => Some(layer),
+            Self::Marker => Some(Layer::Marker),
+            Self::Eraser => None,
         }
     }
 }
@@ -304,21 +333,17 @@ impl Sheet {
             bottom: (from.y.max(to.y) + reach).ceil() as usize,
         })?;
 
-        let single;
-        let layers = match stroke.tool {
-            Tool::Eraser => &Layer::ALL[..],
-            Tool::Paint(layer) => {
-                single = [layer];
-                &single[..]
-            }
-        };
+        let layer = stroke.tool.layer();
+        let layers = Layer::ALL
+            .into_iter()
+            .filter(|each| layer.is_none_or(|layer| layer == *each));
         let mut changed = None;
         for y in bounds.top / TILE..=(bounds.bottom - 1) / TILE {
             for x in bounds.left / TILE..=(bounds.right - 1) / TILE {
                 let Some(part) = bounds.intersection(Area::tile(x, y)) else {
                     continue;
                 };
-                for &layer in layers {
+                for layer in layers.clone() {
                     if self.line_in_tile(stroke, Key { layer, x, y }, part, from, to) {
                         changed = join(changed, Some(part));
                     }
@@ -337,7 +362,7 @@ impl Sheet {
         from: Dot,
         to: Dot,
     ) -> bool {
-        let erase = stroke.tool == Tool::Eraser;
+        let erase = stroke.tool.layer().is_none();
         let existing = self.tiles.remove(&key);
         let existed = existing.is_some();
         if erase && !existed {
@@ -389,6 +414,10 @@ impl Sheet {
             bottom: rows.end,
         };
 
+        // Macht aus der Rampe von zwei Maskenpixeln eine von einem Seitenpixel,
+        // sonst wären vergrößerte Striche unscharf. In 1/256.
+        let sharpness = ((2.0 / page.step).max(1.0) * 256.0) as i32;
+
         let row_length = (cut.right - cut.left) * 4;
         let mut result: Option<Vec<u8>> = None;
         for layer in Layer::ALL {
@@ -416,9 +445,12 @@ impl Sheet {
                 let (line, _) = line.as_chunks_mut::<4>();
                 for (pixel, &(left, right, fx)) in line.iter_mut().zip(&columns.at) {
                     let mix = |a: u8, b: u8, f: u32| u32::from(a) * (256 - f) + u32::from(b) * f;
-                    let alpha = (mix(upper[left], upper[right], fx) * (256 - fy)
+                    let mixed = (mix(upper[left], upper[right], fx) * (256 - fy)
                         + mix(lower[left], lower[right], fx) * fy)
-                        >> 16;
+                        >> 8;
+                    let half = 255 * 128;
+                    let sharp = (((mixed as i32 - half) * sharpness) >> 8) + half;
+                    let alpha = (sharp >> 8).clamp(0, 255) as u32;
                     if alpha == 0 {
                         continue;
                     }
@@ -489,6 +521,9 @@ impl Samples {
 }
 
 /// Deckung eines Pixels durch eine Linie mit runden Enden, 0 bis 255.
+///
+/// Der Strich endet bei der halben Deckung. Die Rampe ist zwei Pixel breit statt
+/// einem, damit `compose` daraus in jeder Größe eine glatte Kante machen kann.
 fn coverage(from: Dot, to: Dot, x: f32, y: f32) -> u8 {
     let (dx, dy) = (to.x - from.x, to.y - from.y);
     let length = dx * dx + dy * dy;
@@ -499,7 +534,7 @@ fn coverage(from: Dot, to: Dot, x: f32, y: f32) -> u8 {
     };
     let nearest = from.mix(to, along);
     let distance = ((x - nearest.x).powi(2) + (y - nearest.y).powi(2)).sqrt();
-    ((nearest.radius + 0.5 - distance).clamp(0.0, 1.0) * 255.0) as u8
+    (((nearest.radius - distance) / 2.0 + 0.5).clamp(0.0, 1.0) * 255.0) as u8
 }
 
 fn pack(tile: &[u8]) -> Vec<u8> {
@@ -528,7 +563,7 @@ mod tests {
     use super::*;
 
     const A4: (f64, f64) = (595.0, 842.0);
-    const RED: Tool = Tool::Paint(Layer::Red);
+    const RED: Tool = Tool::Pen(Layer::Red, Width::Medium);
 
     fn sheet() -> Sheet {
         Sheet::new(A4, Vec::new()).unwrap()
@@ -606,7 +641,7 @@ mod tests {
         let mut sheet = sheet();
         let line = [(50.0, 50.0), (80.0, 50.0)];
         draw(&mut sheet, RED, &line);
-        draw(&mut sheet, Tool::Paint(Layer::Marker), &line);
+        draw(&mut sheet, Tool::Marker, &line);
         draw(&mut sheet, RED, &[(200.0, 200.0)]);
         let changes = draw(&mut sheet, Tool::Eraser, &line);
 
@@ -672,17 +707,51 @@ mod tests {
     }
 
     #[test]
-    fn pressure_changes_the_width() {
-        let width = |pressure| {
+    fn width_follows_pen_and_pressure() {
+        let width = |width, pressure| {
             let mut sheet = sheet();
-            sheet.pen_down(RED, 100.5, 100.5, pressure);
+            sheet.pen_down(Tool::Pen(Layer::Black, width), 100.5, 100.5, pressure);
             sheet.pen_up();
-            (80..120)
-                .filter(|x| pixel(&sheet, Layer::Red, *x, 100) > 127)
-                .count()
+            let covered = |x| f64::from(pixel(&sheet, Layer::Black, x, 100));
+            (80..120).map(covered).sum::<f64>() / 255.0
         };
-        assert!(width(0.0) >= 1);
-        assert!(width(1.0) > width(0.0) + 2);
+        for pen in [Width::Fine, Width::Medium, Width::Bold] {
+            assert!(width(pen, 0.0) > 1.5);
+            assert!(width(pen, 1.0) > width(pen, 0.0));
+        }
+        assert!(width(Width::Fine, 0.5) < width(Width::Medium, 0.5));
+        assert!(width(Width::Medium, 0.5) < width(Width::Bold, 0.5));
+    }
+
+    #[test]
+    fn strokes_are_sharp_at_every_size() {
+        let mut sheet = Sheet::new((500.0, 500.0), Vec::new()).unwrap();
+        let line = [(20.0, 30.3), (300.0, 30.3)];
+        draw(&mut sheet, Tool::Pen(Layer::Black, Width::Medium), &line);
+        // Ein Pixel breiter Streifen quer über den Strich.
+        for zoom in [1.0, 1.13, 2.0, 4.5] {
+            let height = (60.0 * zoom) as usize;
+            let page = vec![255; height * 4];
+            let pixels = Pixels {
+                data: &page,
+                stride: 4,
+                origin: ((100.0 * zoom) as usize, 0),
+                step: 1.0 / zoom,
+            };
+            let all = Area {
+                left: 0,
+                top: 0,
+                right: 1,
+                bottom: height,
+            };
+            let strip = sheet.compose(&pixels, all).unwrap();
+            let dark: Vec<_> = strip.iter().step_by(4).map(|gray| 255 - gray).collect();
+            // Je Kante nur ein bis zwei Übergangspixel, und die Breite stimmt.
+            let soft = dark.iter().filter(|dark| (8..248).contains(*dark)).count();
+            assert!(soft <= 3, "Zoom {zoom}: {dark:?}");
+            let width = dark.iter().map(|dark| f64::from(*dark)).sum::<f64>() / 255.0;
+            assert!((width - 4.0 * zoom).abs() < 0.25, "Zoom {zoom}: {width}");
+        }
     }
 
     #[test]
@@ -730,7 +799,7 @@ mod tests {
                 let at = |v: f64| (v * width as f64) as usize;
                 pixels[(at(y) * width + at(x)) * 4]
             };
-            assert!((26..74).all(|x| blue(f64::from(x) / 100.0, 0.25) < 60));
+            assert!((26..74).all(|x| blue(f64::from(x) / 100.0, 0.25) < 70));
             for (x, y) in [(0.24, 0.25), (0.76, 0.25), (0.5, 0.245), (0.5, 0.255)] {
                 assert_eq!(blue(x, y), 255, "Breite {width}, {x}/{y}");
             }
@@ -741,7 +810,7 @@ mod tests {
     fn cuts_fit_together_without_seams() {
         let mut sheet = Sheet::new((500.0, 500.0), Vec::new()).unwrap();
         draw(&mut sheet, RED, &[(100.0, 130.0), (1500.0, 1400.0)]);
-        draw(&mut sheet, Tool::Paint(Layer::Marker), &[(700.0, 700.0)]);
+        draw(&mut sheet, Tool::Marker, &[(700.0, 700.0)]);
         let width = 1280;
         let (whole, page) = (composed(&sheet, width), vec![255; width * width * 4]);
         for (left, top) in [(0, 0), (512, 512), (1024, 1024), (512, 256)] {
@@ -782,7 +851,7 @@ mod tests {
     #[test]
     fn marker_keeps_notes_black() {
         let mut sheet = Sheet::new((500.0, 500.0), Vec::new()).unwrap();
-        draw(&mut sheet, Tool::Paint(Layer::Marker), &[(8.0, 8.0)]);
+        draw(&mut sheet, Tool::Marker, &[(8.0, 8.0)]);
         let cut = Area {
             left: 7,
             top: 7,
