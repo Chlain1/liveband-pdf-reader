@@ -36,7 +36,8 @@ Zwischen Songs und Setlists wechselst du oben oder durch Wischen zur Seite.
   zum Beispiel `1-2-1-3` eintragen. Weiterblättern folgt dieser Reihenfolge.
 - **Setlist anlegen:** Reiter „Setlists“, dann Plus oben links.
 - **Setlist füllen und sortieren:** Setlist öffnen, Songs über das Plus
-  hinzufügen, am Griff links ziehen oder mit den Pfeilen verschieben.
+  hinzufügen, am Griff links ziehen oder mit den Pfeilen verschieben. Steht ein
+  Song schon in der Setlist, fragt die App nach.
 - **Spielen:** Song antippen, in der Setlist auch über den Startknopf oben.
 
 ### Noten

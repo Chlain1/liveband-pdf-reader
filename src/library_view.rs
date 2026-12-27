@@ -619,24 +619,22 @@ impl LibraryView {
 
     /// Auswahl mit Suche. Bleibt offen, damit mehrere Songs schnell gehen.
     fn pick_songs(self: &Rc<Self>, page: &Rc<SetlistPage>) {
+        let entries = self.library.borrow().entries(page.id);
+        let entries = self.check(entries).unwrap_or_default();
         let songs = SongList::new();
         songs.fill(self.all_songs(), |song, row| {
-            let id = song.id;
+            // Häkchen an allem, was schon in der Setlist steht.
             let added = gtk::Image::from_icon_name("object-select-symbolic");
-            added.set_visible(false);
+            added.set_visible(entries.iter().any(|entry| entry.song.id == song.id));
             row.add_suffix(&added);
             row.connect_activated(glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 #[strong]
                 page,
-                move |_| {
-                    let result = this.library.borrow().add_entry(page.id, id);
-                    if this.check(result).is_some() {
-                        added.set_visible(true);
-                    }
-                    this.refresh_entries(&page);
-                }
+                #[strong]
+                song,
+                move |_| this.add_to_setlist(&page, &song, &added)
             ));
         });
         let view = adw::ToolbarView::builder().content(&songs.widget).build();
@@ -648,6 +646,46 @@ impl LibraryView {
             .child(&view)
             .build()
             .present(Some(&self.navigation));
+    }
+
+    /// Fragt nach, wenn der Song schon in der Setlist steht.
+    fn add_to_setlist(self: &Rc<Self>, page: &Rc<SetlistPage>, song: &Song, added: &gtk::Image) {
+        let entries = self.library.borrow().entries(page.id);
+        let Some(entries) = self.check(entries) else {
+            return;
+        };
+        let places: Vec<String> = (1..)
+            .zip(&entries)
+            .filter(|(_, entry)| entry.song.id == song.id)
+            .map(|(place, _): (usize, _)| place.to_string())
+            .collect();
+        let id = song.id;
+        let add = glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[strong]
+            page,
+            #[strong]
+            added,
+            move || {
+                let result = this.library.borrow().add_entry(page.id, id);
+                if this.check(result).is_some() {
+                    added.set_visible(true);
+                }
+                this.refresh_entries(&page);
+            }
+        );
+        if places.is_empty() {
+            return add();
+        }
+        let dialog = self.confirm(
+            &format!("„{}“ noch einmal hinzufügen?", song.title),
+            &format!("Der Song steht schon auf Platz {}.", places.join(", ")),
+            "Trotzdem hinzufügen",
+            add,
+        );
+        // Hier geht nichts verloren.
+        dialog.set_response_appearance(DELETE, adw::ResponseAppearance::Default);
     }
 
     // Backup
@@ -791,7 +829,13 @@ impl LibraryView {
     }
 
     /// Rückfrage, bevor etwas verloren geht. Eingabetaste und Schließen brechen ab.
-    fn confirm(&self, heading: &str, body: &str, action: &str, done: impl Fn() + 'static) {
+    fn confirm(
+        &self,
+        heading: &str,
+        body: &str,
+        action: &str,
+        done: impl Fn() + 'static,
+    ) -> adw::AlertDialog {
         let dialog = adw::AlertDialog::builder()
             .heading(heading)
             .body(body)
@@ -802,6 +846,7 @@ impl LibraryView {
         dialog.set_response_appearance(DELETE, adw::ResponseAppearance::Destructive);
         dialog.connect_response(Some(DELETE), move |_, _| done());
         dialog.present(Some(&self.navigation));
+        dialog
     }
 
     /// Dialog mit Textfeldern. Das erste darf nicht leer sein. Mit `delete`
