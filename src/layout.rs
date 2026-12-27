@@ -148,6 +148,8 @@ pub struct Unzoomed {
     pub place: Placement,
     /// Ihre Größe in Gerätepixeln.
     pub size: (f64, f64),
+    /// So breit ist der Platz, der rechts neben ihr frei bleibt.
+    pub free: f64,
     pub clip: Spot,
 }
 
@@ -175,7 +177,7 @@ pub fn arrange(pages: &[Unzoomed], zoom: Zoom, viewport: Viewport) -> (Placement
         .map(|page| Spot {
             left: page.place.left,
             top: page.place.top,
-            right: page.place.left + page.size.0,
+            right: page.place.left + page.size.0 + page.free,
             bottom: page.place.top + page.size.1,
         })
         .reduce(Spot::union)
@@ -293,6 +295,7 @@ mod tests {
                     fit: 1.0,
                 },
                 size: (900.0, 1300.0),
+                free: 0.0,
                 clip: slot.clip,
             })
             .collect()
@@ -370,6 +373,18 @@ mod tests {
         // Die Grenze wandert mit, der Rand dazwischen bleibt verborgen.
         assert_eq!(after[0].clip.right, after[1].clip.left);
         assert_eq!(after[0].clip.right, 520.0);
+    }
+
+    #[test]
+    fn last_single_page_stays_left_when_zooming() {
+        let pages = &mut pair()[..1];
+        pages[0].free = 960.0;
+        let (start, before) = arrange(pages, Zoom::default(), WIDE);
+        let at = (400.0, 600.0);
+        let zoom = Zoom::pinched(start, 1.05, at, at);
+        let (_, after) = arrange(pages, zoom, WIDE);
+        let shift = after[0].place.left - before[0].place.left;
+        assert!(shift.abs() < 30.0, "{shift}");
     }
 
     #[test]

@@ -6,12 +6,18 @@
 
 use std::f64::consts::{PI, TAU};
 
-use gtk::cairo::{self, Context, FontSlant, FontWeight, Format, ImageSurface, LineCap, LineJoin};
+use gtk::cairo::{
+    self, Context, FontOptions, FontSlant, FontWeight, Format, HintMetrics, ImageSurface, LineCap,
+    LineJoin,
+};
 
 /// So viel feiner wird gezeichnet, bevor daraus Maskenpixel werden.
 const FINE: usize = 4;
 /// Längere Texte wären breiter als eine Seite.
 pub const MOST_LETTERS: i32 = 60;
+/// So breit darf ein Text höchstens sein, in Maskenpixeln. Eine A4-Seite hat
+/// hochkant 1131.
+const MOST_WIDTH: f64 = 1100.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sign {
@@ -221,12 +227,24 @@ impl Print {
 }
 
 impl Stamp {
+    /// Text zum Stempeln. Vorzeichen, die in vielen Schriften fehlen und dann nur ein
+    /// leeres Kästchen wären, stehen darin so, wie man sie tippt.
+    pub fn text(text: &str) -> Self {
+        let plain = |letter: char| match letter {
+            '♭' => 'b',
+            '♯' => '#',
+            letter if letter.is_control() => ' ',
+            letter => letter,
+        };
+        Self::Text(text.trim().chars().map(plain).collect())
+    }
+
     /// Druckt in dieser Schriftgröße, gemessen in Maskenpixeln.
     pub fn print(&self, size: f64) -> Result<Print, String> {
         self.paint(size).map_err(|error| error.to_string())
     }
 
-    fn paint(&self, size: f64) -> Result<Print, cairo::Error> {
+    fn paint(&self, mut size: f64) -> Result<Print, cairo::Error> {
         let (width, height, baseline) = match self {
             Self::Sign(sign) => {
                 let (width, height) = sign.size();
@@ -234,7 +252,12 @@ impl Stamp {
             }
             Self::Text(text) => {
                 let cr = Context::new(ImageSurface::create(Format::A8, 1, 1)?)?;
-                choose_font(&cr, size);
+                choose_font(&cr, size)?;
+                let width = cr.text_extents(text)?.x_advance();
+                if width > MOST_WIDTH {
+                    size *= MOST_WIDTH / width;
+                    choose_font(&cr, size)?;
+                }
                 let font = cr.font_extents()?;
                 let height = font.ascent() + font.descent();
                 (cr.text_extents(text)?.x_advance(), height, font.ascent())
@@ -255,7 +278,7 @@ impl Stamp {
                     sign.draw(&cr)?;
                 }
                 Self::Text(text) => {
-                    choose_font(&cr, size);
+                    choose_font(&cr, size)?;
                     cr.move_to(1.0, 1.0 + baseline);
                     cr.show_text(text)?;
                 }
@@ -270,9 +293,14 @@ impl Stamp {
     }
 }
 
-fn choose_font(cr: &Context, size: f64) {
+fn choose_font(cr: &Context, size: f64) -> Result<(), cairo::Error> {
     cr.select_font_face("sans", FontSlant::Normal, FontWeight::Bold);
     cr.set_font_size(size);
+    // Ohne gerundete Buchstabenbreiten passt der gemessene Platz genau.
+    let mut options = FontOptions::new()?;
+    options.set_hint_metrics(HintMetrics::Off);
+    cr.set_font_options(&options);
+    Ok(())
 }
 
 /// Jedes Maskenpixel ist der Durchschnitt über zwei mal zwei Pixel. So bekommt
@@ -352,6 +380,18 @@ mod tests {
         assert!(large.width > short.width && large.height() > short.height());
         assert!(ink(&print("Übergang jäh", 34.0)) > ink(&long));
         assert_eq!(ink(&print("", 34.0)), 0);
+    }
+
+    #[test]
+    fn text_is_typed_and_fits_on_the_page() {
+        let text = |text: &str| Stamp::text(text) == Stamp::Text("Bb7 F# x".into());
+        assert!(text(" B♭7 F♯\tx\n"));
+        let line = "W".repeat(MOST_LETTERS as usize);
+        for size in [24.0, 34.0, 52.0] {
+            let print = Stamp::text(&line).print(size).unwrap();
+            assert!(print.width as f64 <= MOST_WIDTH + 10.0, "{}", print.width);
+            assert!(is_complete(&print));
+        }
     }
 
     #[test]

@@ -22,7 +22,7 @@ git pull && ./install.sh
 ```
 
 Auf anderen Distributionen genügt `cargo build --release`. Nötig sind Rust ab
-1.92, GTK ab 4.14, libadwaita ab 1.5, Poppler (GLib) und SQLite.
+1.92, GTK ab 4.14, libadwaita ab 1.5 (besser ab 1.6.3), Poppler (GLib) und SQLite.
 
 ## Bedienung
 
@@ -61,7 +61,8 @@ speichert die App von selbst.
 
 - **Text und Zeichen:** Akkord zusammentippen, eigenen Text schreiben oder ein
   Zeichen wählen, zum Beispiel Atemzeichen oder Fermate. Gestempelt wird, was
-  zuletzt gewählt oder getippt wurde. Dann mit dem Stift auf die Stelle tippen und
+  zuletzt gewählt oder getippt wurde. Wer die Auswahl wieder öffnet, beginnt mit dem
+  ersten Baustein einen neuen Akkord. Dann mit dem Stift auf die Stelle tippen und
   vor dem Absetzen zurechtschieben. Farbe und Größe kommen von der letzten Farbe
   und der Stiftstärke.
 - **Auswählen** (Schlinge): Zeichen, Text oder Handschrift mit dem Stift

@@ -8,7 +8,7 @@ use gtk::cairo::{self, Context, Format, ImageSurface, Operator, PdfSurface};
 
 use crate::annotations::{Layer, Sheet, resolution};
 use crate::backup::{self, Temporary, write_file};
-use crate::library::{DATABASE, Library, Song, find_copy, text};
+use crate::library::{DATABASE, Library, Song, find_copies, text};
 use crate::renderer::open_document;
 
 type Result<T> = std::result::Result<T, String>;
@@ -31,7 +31,7 @@ pub fn save_setlist(data: &Path, setlist: i64, target: &Path) -> Result<()> {
 pub struct Shared {
     folder: Temporary,
     /// Songs, deren PDF schon in der Bibliothek ist, und ihre Kennung dort.
-    known: HashMap<i64, i64>,
+    known: HashMap<i64, Vec<i64>>,
 }
 
 /// Entpackt eine Setlist neben der Bibliothek, ohne sie zu ändern.
@@ -47,7 +47,7 @@ pub fn read_setlist(data: &Path, source: &Path) -> Result<Shared> {
     let known = library
         .songs()?
         .iter()
-        .filter_map(|song| Some((song.id, find_copy(&library.path(song), &own)?)))
+        .map(|song| (song.id, find_copies(&library.path(song), &own)))
         .collect();
     Ok(Shared { folder, known })
 }
@@ -300,6 +300,50 @@ mod tests {
         assert_eq!(target.setlists().unwrap().len(), 2);
         assert_eq!(fs::read_dir(target.folder()).unwrap().count(), 2);
         assert!(!data(&to).join(crate::library::TEMPORARY).exists());
+    }
+
+    /// Aus einem Liederbuch ist jeder Song dasselbe PDF mit eigener Seitenfolge.
+    #[test]
+    fn songs_from_one_book_stay_apart() {
+        let add = |library: &mut Library, pdf: &Path, title: &str, order: &[usize]| {
+            let import = prepare_import(pdf, library.folder()).unwrap();
+            library.add(import).unwrap();
+            let mut songs = library.songs().unwrap();
+            let song = songs.iter_mut().max_by_key(|song| song.id).unwrap();
+            song.title = title.into();
+            song.order = order.to_vec();
+            library.update_song(song).unwrap();
+        };
+        let (from, to) = (Folder::new("book-from"), Folder::new("book-to"));
+        let mut source = library(&from, &["Buch"]);
+        let book = from.0.join("Buch.pdf");
+        source.delete_song(source.songs().unwrap()[0].id).unwrap();
+        add(&mut source, &book, "X", &[0]);
+        add(&mut source, &book, "Y", &[1]);
+        source.create_setlist("Probe").unwrap();
+        let setlist = source.setlists().unwrap()[0].id;
+        for song in source.songs().unwrap() {
+            source.add_entry(setlist, song.id).unwrap();
+        }
+        let file = from.0.join("Probe.tar");
+        save_setlist(&data(&from), setlist, &file).unwrap();
+
+        // Dort ist schon X, aber noch nicht Y. Beim zweiten Mal sind beide da.
+        let mut target = library(&to, &[]);
+        add(&mut target, &book, "X", &[0]);
+        for known in [1, 2] {
+            let shared = read_setlist(&data(&to), &file).unwrap();
+            assert_eq!(shared.add_to(&mut target).unwrap().known, known);
+            let newest = target.setlists().unwrap();
+            let newest = newest.iter().max_by_key(|setlist| setlist.id).unwrap().id;
+            let entries = target.entries(newest).unwrap();
+            let songs: Vec<_> = entries
+                .iter()
+                .map(|entry| (entry.song.title.as_str(), entry.song.order.as_slice()))
+                .collect();
+            assert_eq!(songs, [("X", &[0][..]), ("Y", &[1][..])]);
+            assert_eq!(target.songs().unwrap().len(), 2);
+        }
     }
 
     #[test]

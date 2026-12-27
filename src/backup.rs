@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::library::{DATABASE, Library, Song, TEMPORARY, text};
+use crate::library::{DATABASE, Library, Song, TEMPORARY, sync_folder, text};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -57,7 +57,10 @@ pub fn write_file(target: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Res
     let finish = || {
         // Damit ein USB-Stick gleich danach abgezogen werden kann.
         File::open(&unfinished)?.sync_all()?;
-        fs::rename(&unfinished, target)
+        fs::rename(&unfinished, target)?;
+        // Auch der Name muss auf dem Stick stehen.
+        target.parent().map(sync_folder);
+        Ok::<_, std::io::Error>(())
     };
     write(&unfinished)
         .and_then(|()| finish().map_err(text))

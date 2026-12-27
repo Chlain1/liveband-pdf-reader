@@ -50,6 +50,8 @@ struct Playing {
 pub struct Window {
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
+    /// Letzte Meldung, dass etwas mit den Noten nicht ging.
+    failed: RefCell<Option<adw::Toast>>,
     stack: gtk::Stack,
     bars: adw::ToolbarView,
     title: adw::WindowTitle,
@@ -221,6 +223,7 @@ impl Window {
         let this = Rc::new(Self {
             window,
             toasts,
+            failed: RefCell::new(None),
             stack,
             bars,
             title,
@@ -289,7 +292,13 @@ impl Window {
                 Notice::ViewChanged => this.update_position(),
                 Notice::SelectionChanged => this.place_delete(),
                 Notice::UndoChanged => this.tools.set_can_undo(this.view.can_undo()),
-                Notice::Failed(message) => show_toast(&this.toasts, &message),
+                Notice::Failed(message) => {
+                    // Bei voller Platte käme sonst nach jedem Strich noch eine dazu.
+                    let toast = show_toast(&this.toasts, &message);
+                    if let Some(old) = this.failed.replace(Some(toast)) {
+                        old.dismiss();
+                    }
+                }
             }
         ));
         this.delete.connect_clicked(glib::clone!(
@@ -332,6 +341,7 @@ impl Window {
             ),
         );
         this.add_keys();
+        hold(this.bars.upcast_ref());
         this.hold_still();
         this
     }
@@ -558,10 +568,12 @@ impl Window {
                         };
                         this.play(vec![track], Step::default());
                     }
-                    Err(message) => show_toast(
-                        &this.toasts,
-                        &format!("PDF lässt sich nicht öffnen: {message}"),
-                    ),
+                    Err(message) => {
+                        show_toast(
+                            &this.toasts,
+                            &format!("PDF lässt sich nicht öffnen: {message}"),
+                        );
+                    }
                 }
             }
         ));
@@ -768,6 +780,7 @@ impl Window {
             let Some(dialog) = window.visible_dialog() else {
                 return;
             };
+            hold(dialog.upcast_ref());
             // Die Fläche daneben liegt bei einem Vorfahren des Inhalts.
             let mut inner = dialog.child();
             while let Some(widget) = inner.filter(|widget| !widget.is::<adw::Dialog>()) {
@@ -841,6 +854,32 @@ impl Window {
             held.replace(None);
         });
         self.window.add_controller(keys);
+    }
+}
+
+/// An einer Leiste ließe sich sonst das Fenster aus dem Vollbild ziehen.
+fn hold(root: &gtk::Widget) {
+    const HELD: &str = "held";
+    if let Some(handle) = root.downcast_ref::<gtk::WindowHandle>()
+        && handle.widget_name() != HELD
+        && let Some(content) = handle.child()
+    {
+        handle.set_widget_name(HELD);
+        let drag = gtk::GestureDrag::new();
+        // Erst beim Ziehen, sonst gingen die Knöpfe nicht mehr.
+        drag.connect_drag_update(|drag, x, y| {
+            let window = drag.widget().and_then(|widget| widget.root());
+            let window = window.and_downcast::<gtk::Window>();
+            if x.hypot(y) > 4.0 && window.is_some_and(|window| window.is_fullscreen()) {
+                drag.set_state(gtk::EventSequenceState::Claimed);
+            }
+        });
+        content.add_controller(drag);
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        hold(&widget);
     }
 }
 

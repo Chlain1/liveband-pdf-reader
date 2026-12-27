@@ -49,11 +49,10 @@ impl Choice {
 
     /// Stempelt ab jetzt diesen Text, ohne Text das letzte Zeichen.
     fn stamp_text(&self, text: &str) {
-        let text = text.trim();
-        self.stamp.replace(if text.is_empty() {
+        self.stamp.replace(if text.trim().is_empty() {
             Stamp::Sign(self.sign.get())
         } else {
-            Stamp::Text(text.to_owned())
+            Stamp::text(text)
         });
         self.stamp();
     }
@@ -280,6 +279,14 @@ fn stamp_dialog(choice: &Rc<Choice>) -> adw::Dialog {
         .secondary_icon_tooltip_text("Leeren")
         .build();
     entry.connect_icon_release(|entry, _| entry.set_text(""));
+    // Nach dem Stempeln beginnt der erste Baustein einen neuen Akkord, statt „Cm7“
+    // zu „Cm7F“ zu verlängern.
+    let used = Rc::new(Cell::new(false));
+    dialog.connect_closed(glib::clone!(
+        #[strong]
+        used,
+        move |_| used.set(true)
+    ));
     let accept = icon_button("object-select-symbolic", "Diesen Text stempeln");
     accept.add_css_class("suggested-action");
     accept.set_sensitive(false);
@@ -289,7 +296,10 @@ fn stamp_dialog(choice: &Rc<Choice>) -> adw::Dialog {
         accept,
         #[strong]
         choice,
+        #[strong]
+        used,
         move |entry| {
+            used.set(false);
             let text = entry.text();
             accept.set_sensitive(!text.trim().is_empty());
             choice.stamp_text(&text);
@@ -343,7 +353,12 @@ fn stamp_dialog(choice: &Rc<Choice>) -> adw::Dialog {
         button.connect_clicked(glib::clone!(
             #[weak]
             entry,
-            move |_| entry.set_text(&format!("{}{part}", entry.text()))
+            #[strong]
+            used,
+            move |_| {
+                let old = if used.get() { "".into() } else { entry.text() };
+                entry.set_text(&format!("{old}{part}"));
+            }
         ));
     }
     for (index, sign) in Sign::ALL.into_iter().enumerate() {

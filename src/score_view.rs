@@ -22,8 +22,9 @@ use crate::stamps::{Print, Stamp};
 use crate::zoom::{Placement, Zoom};
 
 /// Kantenlänge der Stücke, in denen die Seite angezeigt wird. Beim Schreiben
-/// ändern sich nur wenige davon.
-const CUT: usize = 256;
+/// ändern sich nur wenige davon. GTK kopiert für jedes Bild alle Stücke, und ab
+/// 128 KB holt glibc den Platz dafür jedes Mal neu vom System. Hier sind es 64 KB.
+const CUT: usize = 128;
 
 /// Linie zwischen oberer und unterer Hälfte und um die Auswahl, auf hellem und
 /// dunklem Grund zu sehen.
@@ -166,6 +167,7 @@ impl Pane {
         Unzoomed {
             place,
             size: (image.size.0 * scale, image.size.1 * scale),
+            free: 0.0,
             clip: self.slot.clip,
         }
     }
@@ -289,7 +291,12 @@ struct Shown {
 
 impl Shown {
     fn arrange(&self, viewport: Viewport) -> (Placement, Vec<Placed>) {
-        let pages: Vec<_> = self.panes.iter().map(Pane::unzoomed).collect();
+        let mut pages: Vec<_> = self.panes.iter().map(Pane::unzoomed).collect();
+        if let ([page], [pane]) = (&mut pages[..], &self.panes[..]) {
+            // Neben der letzten Seite eines Songs kann der Platz für eine zweite frei
+            // sein. Ohne ihn spränge sie beim Vergrößern in die Mitte.
+            page.free = f64::from(viewport.width - pane.slot.viewport.width);
+        }
         layout::arrange(&pages, self.zoom, viewport)
     }
 
@@ -1025,8 +1032,9 @@ impl ScoreView {
     /// Die Finger sind weg, jetzt lohnt sich ein scharfes Bild.
     pub fn release_page(&self) {
         if let Some(shown) = self.imp().shown.borrow_mut().as_mut() {
-            shown.grabbed = None;
-            let was_zoomed = shown.zoom.is_active();
+            // Beim Loslassen ist sie vielleicht schon wieder ganz klein.
+            let start = shown.grabbed.take();
+            let was_zoomed = shown.zoom.is_active() || start.is_some_and(|start| start.fit > 1.0);
             shown.zoom = shown.zoom.settled();
             if !shown.zoom.is_active() {
                 for pane in &mut shown.panes {
@@ -1104,7 +1112,12 @@ impl ScoreView {
             };
             // Kommt die Seite in der Setlist gleich noch einmal, gilt dort das Neue.
             let ids = imp.ids.borrow();
-            let is_shown = |position: Position| shown.view.positions().any(|at| at == position);
+            // Mitten im Strich kann schon weitergeblättert sein.
+            let view = self.navigation().view().filter(|view| *view == shown.view);
+            let is_shown = |position: Position| {
+                let mut shown = view.into_iter().flat_map(View::positions);
+                shown.any(|at| at == position)
+            };
             imp.written.borrow_mut().retain(|position, _| {
                 is_shown(*position)
                     || position.page != edit.page
@@ -1171,8 +1184,11 @@ impl ScoreView {
         self.close();
         navigation.set_halves(self.imp().halves.get());
         navigation.set_pairs(layout::has_pairs(self.imp().viewport.get()));
-        let (songs, ids) = songs.into_iter().map(|song| (song.path, song.id)).unzip();
-        self.imp().ids.replace(ids);
+        self.imp()
+            .ids
+            .replace(songs.iter().map(|song| song.id).collect());
+        let paths = songs.into_iter().map(|song| song.path);
+        let songs = paths.zip(navigation.orders().iter().cloned()).collect();
         let generation = self.imp().generation.get();
         let view = glib::SendWeakRef::from(self.downgrade());
         let renderer = Renderer::new(songs, move |event| {
@@ -1229,6 +1245,8 @@ impl ScoreView {
 
     fn turn(&self, turn: impl Fn(&mut Navigation) -> bool) -> bool {
         let imp = self.imp();
+        // Dann steht vielleicht auch auf einer Seite, die sichtbar bleibt, etwas im Rand.
+        let zoomed = self.is_zoomed();
         {
             let mut navigation = imp.navigation.borrow_mut();
             let left = navigation.view();
@@ -1239,7 +1257,7 @@ impl ScoreView {
             // im Rand.
             let pages = |view: Option<View>| view.into_iter().flat_map(View::positions);
             for left in pages(left) {
-                if pages(navigation.view()).all(|page| page != left) {
+                if zoomed || pages(navigation.view()).all(|page| page != left) {
                     imp.written.borrow_mut().remove(&left);
                 }
             }
@@ -1265,7 +1283,7 @@ impl ScoreView {
                     );
                 }
                 imp.failed.borrow_mut().remove(&key.position);
-                if image.size.0 > image.size.1 {
+                if image.wide {
                     let new = imp.navigation.borrow_mut().set_wide(key.position.song);
                     if new && layout::has_pairs(imp.viewport.get()) {
                         // Neben dieser Seite ist kein Platz für eine zweite.
@@ -1275,15 +1293,25 @@ impl ScoreView {
                 }
                 if key.crop.is_some() {
                     let wanted = self.wanted_details();
-                    if let Some(index) = wanted.iter().position(|wanted| *wanted == Some(key))
-                        && let Some(shown) = imp.shown.borrow_mut().as_mut()
-                    {
-                        shown.panes[index].detail = Some((key, Picture::new(Rc::new(image))));
-                        self.queue_draw();
+                    let image = Rc::new(image);
+                    if let Some(shown) = imp.shown.borrow_mut().as_mut() {
+                        // Dieselbe Seite kann links und rechts stehen.
+                        for (pane, wanted) in shown.panes.iter_mut().zip(wanted) {
+                            if wanted == Some(key) {
+                                pane.detail = Some((key, Picture::new(image.clone())));
+                                self.queue_draw();
+                            }
+                        }
                     }
                 } else if self.wanted().contains(&key) {
                     imp.cache.borrow_mut().insert(key, Rc::new(image));
                     self.show_current();
+                    if self.is_zoomed() {
+                        // Der Ausschnitt richtet sich nach dem neuen Bild.
+                        self.refresh();
+                    }
+                    // Der Rahmen liegt darauf vielleicht woanders.
+                    self.emit(Notice::SelectionChanged);
                 }
             }
             Event::RenderFailed { key, message } => {

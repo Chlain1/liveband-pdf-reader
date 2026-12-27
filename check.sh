@@ -9,7 +9,7 @@ echo "== System =="
 (. /etc/os-release && echo "Distribution: $PRETTY_NAME")
 echo "Kernel: $(uname -r) ($(uname -m))"
 echo "CPU: $(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo | head -n 1)"
-free -h | awk '/^Mem/ {print "RAM: " $2 ", verfügbar " $7}'
+LC_ALL=C free -h | awk '/^Mem/ {print "RAM: " $2 ", verfügbar " $7}'
 echo "Frei im Projektordner: $(df -h --output=avail . | tail -n 1 | tr -d ' ')"
 
 echo

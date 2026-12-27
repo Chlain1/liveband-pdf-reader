@@ -4,22 +4,21 @@
 /// Helligkeit. Zweimal angewandt entsteht wieder die alte Farbe.
 pub fn swap(color: [u8; 3]) -> [u8; 3] {
     let [a, b, c] = color;
-    let shift = 255 - i16::from(a.min(b).min(c)) - i16::from(a.max(b).max(c));
-    // Bleibt immer zwischen 0 und 255.
-    color.map(|channel| (i16::from(channel) + shift) as u8)
+    // Läuft vielleicht über, das Ergebnis liegt aber immer zwischen 0 und 255.
+    let shift = (255 - a.max(b).max(c)).wrapping_sub(a.min(b).min(c));
+    [
+        a.wrapping_add(shift),
+        b.wrapping_add(shift),
+        c.wrapping_add(shift),
+    ]
 }
 
 /// Tauscht in allen Pixeln, 4 Byte je Pixel, die Deckkraft hinten.
 pub fn swap_all(pixels: &mut [u8]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         let [a, b, c, alpha] = *pixel;
-        *pixel = if a == b && b == c {
-            // Dasselbe Ergebnis, nur schneller. Fast alle Pixel sind grau.
-            (u32::from_le_bytes(*pixel) ^ 0x00ff_ffff).to_le_bytes()
-        } else {
-            let [a, b, c] = swap([a, b, c]);
-            [a, b, c, alpha]
-        };
+        let [a, b, c] = swap([a, b, c]);
+        *pixel = [a, b, c, alpha];
     }
 }
 

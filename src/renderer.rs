@@ -71,6 +71,8 @@ pub struct PageImage {
     pub origin: (usize, usize),
     pub written: Option<Area>,
     pub dark: bool,
+    /// Hat der Song irgendwo eine Seite im Querformat?
+    pub wide: bool,
 }
 
 pub enum Event {
@@ -91,9 +93,9 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    /// Rendert aus den PDFs der Songs, geöffnet wird erst bei Bedarf.
-    /// `notify` läuft im Render-Thread.
-    pub fn new(songs: Vec<PathBuf>, notify: impl Fn(Event) + Send + 'static) -> Self {
+    /// Rendert aus den PDFs der Songs mit ihren Seitenfolgen, geöffnet wird erst bei
+    /// Bedarf. `notify` läuft im Render-Thread.
+    pub fn new(songs: Vec<(PathBuf, Vec<usize>)>, notify: impl Fn(Event) + Send + 'static) -> Self {
         let (requests, inbox) = mpsc::channel();
         thread::spawn(move || run(songs, &inbox, notify));
         Self { requests }
@@ -121,29 +123,44 @@ pub fn open_document(path: &Path) -> Result<poppler::Document, String> {
 
 /// Zuletzt benutzte Dokumente, das neueste hinten.
 struct Documents {
-    songs: Vec<PathBuf>,
-    open: Vec<(usize, poppler::Document)>,
+    songs: Vec<(PathBuf, Vec<usize>)>,
+    open: Vec<Open>,
+}
+
+struct Open {
+    song: usize,
+    document: poppler::Document,
+    /// Eine der gespielten Seiten ist im Querformat.
+    wide: bool,
 }
 
 impl Documents {
-    fn get(&mut self, song: usize) -> Result<&poppler::Document, String> {
-        let entry = match self.open.iter().position(|(open, _)| *open == song) {
+    fn get(&mut self, song: usize) -> Result<&Open, String> {
+        let entry = match self.open.iter().position(|open| open.song == song) {
             Some(index) => self.open.remove(index),
             None => {
-                let path = self.songs.get(song).ok_or("Song nicht gefunden")?;
+                let (path, order) = self.songs.get(song).ok_or("Song nicht gefunden")?;
                 let document = open_document(path)?;
+                let is_wide = |index: &usize| {
+                    page(&document, *index).is_ok_and(|page| page.size().0 > page.size().1)
+                };
+                let wide = order.iter().any(is_wide);
                 if self.open.len() >= OPEN_DOCUMENTS {
                     self.open.remove(0);
                 }
-                (song, document)
+                Open {
+                    song,
+                    document,
+                    wide,
+                }
             }
         };
         self.open.push(entry);
-        Ok(&self.open[self.open.len() - 1].1)
+        Ok(&self.open[self.open.len() - 1])
     }
 }
 
-fn run(songs: Vec<PathBuf>, inbox: &Receiver<Vec<PageKey>>, notify: impl Fn(Event)) {
+fn run(songs: Vec<(PathBuf, Vec<usize>)>, inbox: &Receiver<Vec<PageKey>>, notify: impl Fn(Event)) {
     let mut documents = Documents {
         songs,
         open: Vec::new(),
@@ -165,11 +182,21 @@ fn run(songs: Vec<PathBuf>, inbox: &Receiver<Vec<PageKey>>, notify: impl Fn(Even
             continue;
         }
 
-        let key = order.remove(0);
+        let key = order[0];
         let start = Instant::now();
-        let result = documents
+        let trimmed = documents
             .get(key.position.song)
-            .and_then(|document| render(document, key, &mut trimmed));
+            .and_then(|open| Ok((trim_once(&open.document, key.position, &mut trimmed)?, open)));
+        // Die Ränder zu suchen dauert fast so lange wie das Malen. Ist die Seite schon
+        // überholt, geht es gleich mit der neuen Bestellung weiter.
+        if !take_latest(inbox, &mut order) {
+            return;
+        }
+        if order.first() != Some(&key) {
+            continue;
+        }
+        let result =
+            trimmed.and_then(|((page, trimmed), open)| render(&page, trimmed, key, open.wide));
 
         // Kam währenddessen eine neue Bestellung, zählt die fertige Seite mit.
         if !take_latest(inbox, &mut order) {
@@ -199,25 +226,39 @@ fn take_latest(inbox: &Receiver<Vec<PageKey>>, order: &mut Vec<PageKey>) -> bool
     }
 }
 
-fn render(
-    document: &poppler::Document,
-    key: PageKey,
-    trimmed: &mut HashMap<Position, Part>,
-) -> Result<PageImage, String> {
-    let page = i32::try_from(key.position.page)
+fn page(document: &poppler::Document, index: usize) -> Result<poppler::Page, String> {
+    i32::try_from(index)
         .ok()
         .filter(|index| *index < document.n_pages())
         .and_then(|index| document.page(index))
-        .ok_or("Seite nicht lesbar")?;
-    let size = page.size();
-    let trimmed = match trimmed.get(&key.position) {
-        Some(trimmed) => *trimmed,
+        .ok_or("Seite nicht lesbar".into())
+}
+
+/// Eine Seite und ihr Teil ohne weiße Ränder.
+fn trim_once(
+    document: &poppler::Document,
+    position: Position,
+    trimmed: &mut HashMap<Position, Part>,
+) -> Result<(poppler::Page, Part), String> {
+    let page = page(document, position.page)?;
+    let part = match trimmed.get(&position) {
+        Some(part) => *part,
         None => {
-            let found = trim(&page, size)?;
-            trimmed.insert(key.position, found);
+            let found = trim(&page, page.size())?;
+            trimmed.insert(position, found);
             found
         }
     };
+    Ok((page, part))
+}
+
+fn render(
+    page: &poppler::Page,
+    trimmed: Part,
+    key: PageKey,
+    wide: bool,
+) -> Result<PageImage, String> {
+    let size = page.size();
     let written = key
         .written
         .map(|area| Part::from_pixels(area, resolution(size)));
@@ -237,7 +278,7 @@ fn render(
         origin = (crop.left as usize, crop.top as usize);
     }
 
-    let mut surface = paint(&page, (width, height), scale, origin)?;
+    let mut surface = paint(page, (width, height), scale, origin)?;
     if key.dark {
         dark::swap_all(&mut surface.data().map_err(|e| e.to_string())?);
     }
@@ -253,6 +294,7 @@ fn render(
         origin,
         written: key.written,
         dark: key.dark,
+        wide,
     })
 }
 
@@ -336,6 +378,7 @@ mod tests {
 
     fn start(songs: Vec<PathBuf>) -> (Renderer, Receiver<Event>) {
         let (tx, rx) = mpsc::channel();
+        let songs = songs.into_iter().map(|song| (song, vec![0, 1])).collect();
         let renderer = Renderer::new(songs, move |event| {
             let _ = tx.send(event);
         });
@@ -484,6 +527,34 @@ mod tests {
             events.recv_timeout(TIMEOUT),
             Ok(Event::Rendered { .. })
         ));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn wide_pages_are_known_from_the_start() {
+        let path =
+            std::env::temp_dir().join(format!("liveband-test-{}-wide.pdf", std::process::id()));
+        let surface = cairo::PdfSurface::new(200.0, 400.0, &path).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        cr.show_page().unwrap();
+        surface.set_size(400.0, 200.0).unwrap();
+        cr.show_page().unwrap();
+        drop(cr);
+        surface.finish();
+
+        // Einmal wird die breite Seite gespielt, einmal nicht.
+        let (tx, events) = mpsc::channel();
+        let songs = vec![(path.clone(), vec![0, 1]), (path.clone(), vec![0])];
+        let renderer = Renderer::new(songs, move |event| {
+            let _ = tx.send(event);
+        });
+        renderer.request(vec![key(0, 0), key(1, 0)]);
+        for wide in [true, false] {
+            let Ok(Event::Rendered { image, .. }) = events.recv_timeout(TIMEOUT) else {
+                panic!("Seite fehlt");
+            };
+            assert_eq!(image.wide, wide);
+        }
         std::fs::remove_file(path).unwrap();
     }
 

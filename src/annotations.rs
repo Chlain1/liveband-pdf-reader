@@ -19,6 +19,8 @@ const TILE: usize = 256;
 /// Auflösung der Masken: So lang ist die längste Kante jeder Seite.
 const LONGEST_EDGE: f64 = 1600.0;
 const UNDO_STEPS: usize = 10;
+/// Was der Radierer blasser zurückließe, nimmt er ganz weg.
+const FAINT: u8 = 64;
 
 /// Eine Farbe mit eigener Maske. Die Reihenfolge ist die Zeichenreihenfolge,
 /// die Zahlen stehen so in der Datenbank.
@@ -203,6 +205,9 @@ impl Dot {
     }
 }
 
+/// Kacheln, die ein Strich verändert hat, im Zustand davor und komprimiert.
+type Before = BTreeMap<Key, Option<Vec<u8>>>;
+
 /// Der laufende Strich, Stempel oder Umzug. Er lebt nur, bis der Stift abhebt.
 struct Stroke {
     tool: Tool,
@@ -210,8 +215,7 @@ struct Stroke {
     last: Dot,
     /// Bis hierhin ist gezeichnet.
     drawn: Dot,
-    /// Kacheln, die der Strich verändert hat, im Zustand davor.
-    before: BTreeMap<Key, Option<Vec<u8>>>,
+    before: Before,
 }
 
 impl Stroke {
@@ -220,7 +224,7 @@ impl Stroke {
             tool,
             last: dot,
             drawn: dot,
-            before: BTreeMap::new(),
+            before: Before::new(),
         }
     }
 }
@@ -315,6 +319,10 @@ pub fn written(stored: &[(Key, Vec<u8>)]) -> Result<Option<Area>, String> {
     let mut written = None;
     for (key, mask) in stored {
         let place = Area::tile(key.x, key.y);
+        // Liegt sie ganz innerhalb des Gefundenen, ändert sie nichts mehr.
+        if written.is_some_and(|area: Area| area.union(place) == area) {
+            continue;
+        }
         let tile = unpack(mask)?;
         for (y, row) in tile.as_chunks::<TILE>().0.iter().enumerate() {
             let is_ink = |alpha: &u8| *alpha > 127;
@@ -424,13 +432,15 @@ impl Sheet {
     /// Stempelt mittig auf diese Stelle. Bis `pen_up` lässt sich der Stempel mit
     /// weiteren Aufrufen verschieben.
     pub fn stamp(&mut self, layer: Layer, print: &Print, x: f64, y: f64) -> Option<Area> {
-        let earlier = self.cancel();
+        let (earlier, before) = self.restore();
         let dot = Dot {
             x: x as f32,
             y: y as f32,
             radius: 0.0,
         };
         let mut stroke = Stroke::new(Tool::Stamp(layer, Width::Medium), dot);
+        // Beim Verschieben muss nichts noch einmal gepackt werden.
+        stroke.before = before;
         // Links oben, kann auch außerhalb der Seite liegen.
         let corner = |center: f64, length: usize| (center - length as f64 / 2.0).round() as i64;
         let (left, top) = (corner(x, print.width), corner(y, print.height()));
@@ -449,6 +459,9 @@ impl Sheet {
         self.alter(&mut stroke, layer, area, |pixel, x, y| {
             let (x, y) = (x as i64 - left, y as i64 - top);
             *pixel = (*pixel).max(print.mask[y as usize * print.width + x as usize]);
+        });
+        stroke.before.retain(|key, _| {
+            key.layer == layer && Area::tile(key.x, key.y).intersection(area).is_some()
         });
         self.stroke = Some(stroke);
         let stamped = (area.left < area.right && area.top < area.bottom).then_some(area);
@@ -589,15 +602,21 @@ impl Sheet {
 
     /// Verwirft, was seit dem Aufsetzen des Stifts entstanden ist.
     pub fn cancel(&mut self) -> Option<Area> {
+        self.restore().0
+    }
+
+    /// Wie `cancel`, liefert aber auch die Kacheln im Zustand davor.
+    fn restore(&mut self) -> (Option<Area>, Before) {
+        let before = self.stroke.take().map_or(Before::new(), |old| old.before);
         let mut area = None;
-        for (key, before) in self.stroke.take()?.before {
-            match before.and_then(|mask| unpack(&mask).ok()) {
-                Some(tile) => self.tiles.insert(key, tile),
-                None => self.tiles.remove(&key),
+        for (key, mask) in &before {
+            match mask.as_ref().and_then(|mask| unpack(mask).ok()) {
+                Some(tile) => self.tiles.insert(*key, tile),
+                None => self.tiles.remove(key),
             };
             area = join(area, Some(Area::tile(key.x, key.y)));
         }
-        area
+        (area, before)
     }
 
     /// Nimmt den letzten Strich zurück. Ergebnis wie bei `pen_up`.
@@ -662,16 +681,26 @@ impl Sheet {
             return false;
         }
         let mut tile = existing.unwrap_or_else(|| vec![0; TILE * TILE].into());
+        // Hier kann sich nichts mehr ändern.
+        let settled = if erase { 0 } else { 255 };
         let mut changed = false;
         for y in part.top..part.bottom {
             let row = (y - key.y * TILE) * TILE;
             for x in part.left..part.right {
-                let covered = coverage(from, to, x as f32 + 0.5, y as f32 + 0.5);
                 let index = row + x - key.x * TILE;
                 let old = tile[index];
+                if old == settled {
+                    continue;
+                }
+                let covered = coverage(from, to, x as f32 + 0.5, y as f32 + 0.5);
                 // Das Maximum lässt sich kreuzende Striche verschmelzen.
                 let new = if erase {
-                    old.min(255 - covered)
+                    match old.min(255 - covered) {
+                        // Zu blass, um noch sichtbar zu sein. Bliebe das stehen, würde
+                        // die Kachel nie leer.
+                        left if covered > 0 && left < FAINT => 0,
+                        left => left,
+                    }
                 } else {
                     old.max(covered)
                 };
@@ -724,13 +753,17 @@ impl Sheet {
             // dunklen Seiten geschieht dasselbe mit umgekehrten Werten.
             let flip = if page.dark { 255 } else { 0 };
             let width = source.right - source.left;
+            let empty = vec![0; width];
             for (index, &(top, bottom, fy)) in rows.at.iter().enumerate() {
                 let upper = &mask[top * width..][..width];
                 let lower = &mask[bottom * width..][..width];
-                // Das meiste ist leer.
-                if upper.iter().chain(lower).all(|alpha| *alpha == 0) {
+                // Das meiste ist leer. Ganze Zeilen zu vergleichen geht am schnellsten.
+                if upper == empty && lower == empty {
                     continue;
                 }
+                let Some(ink) = inked(upper, lower) else {
+                    continue;
+                };
                 let pixels = result.get_or_insert_with(|| {
                     let mut pixels = Vec::with_capacity(row_length * rows.at.len());
                     for y in cut.top..cut.bottom {
@@ -741,7 +774,9 @@ impl Sheet {
                 });
                 let line = &mut pixels[index * row_length..][..row_length];
                 let (line, _) = line.as_chunks_mut::<4>();
-                for (pixel, column) in line.iter_mut().zip(&columns.at) {
+                let start = columns.at.partition_point(|at| at.1 < ink.start);
+                let end = columns.at.partition_point(|at| at.0 < ink.end);
+                for (pixel, column) in line[start..end].iter_mut().zip(&columns.at[start..end]) {
                     let alpha = u32::from(sharp(upper, lower, column, fy, sharpness));
                     if alpha == 0 {
                         continue;
@@ -835,6 +870,15 @@ pub struct PrintedLayer {
 /// wären vergrößerte Striche unscharf. In 1/256.
 fn sharpness(step: f64) -> i32 {
     ((2.0 / step).max(1.0) * 256.0) as i32
+}
+
+/// Von der ersten bis zur letzten Spalte mit Tinte in zwei Zeilen einer Maske.
+fn inked(upper: &[u8], lower: &[u8]) -> Option<Range<usize>> {
+    let is_ink = |(a, b): (&u8, &u8)| *a | *b != 0;
+    let mut columns = upper.iter().zip(lower);
+    let start = columns.clone().position(is_ink)?;
+    let last = columns.rposition(is_ink)?;
+    Some(start..last + 1)
 }
 
 /// Deckung zwischen vier Maskenpixeln, zwei aus der oberen und zwei aus der
@@ -1001,6 +1045,7 @@ fn unpack(mask: &[u8]) -> Result<Box<[u8]>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stamps::Stamp;
 
     const A4: (f64, f64) = (595.0, 842.0);
     const RED: Tool = Tool::Pen(Layer::Red, Width::Medium);
@@ -1096,6 +1141,22 @@ mod tests {
 
         // Ins Leere radieren ändert nichts.
         assert!(draw(&mut sheet, Tool::Eraser, &[(900.0, 900.0)]).is_empty());
+    }
+
+    /// Zwischen zwei Zügen des Radierers bleibt kein Schleier, der die Kachel hält.
+    #[test]
+    fn eraser_leaves_nothing_invisible() {
+        for gap in 28..34 {
+            let mut sheet = sheet();
+            draw(&mut sheet, Tool::Marker, &[(60.0, 100.0), (160.0, 100.0)]);
+            for step in 0..5 {
+                let y = 40.0 + f64::from(step * gap);
+                draw(&mut sheet, Tool::Eraser, &[(20.0, y), (200.0, y)]);
+            }
+            let mut left = sheet.tiles.values().flat_map(|tile| tile.iter());
+            assert!(left.all(|alpha| *alpha == 0 || *alpha >= FAINT), "{gap}");
+            assert!(sheet.tiles.values().all(|tile| tile.iter().any(|a| *a > 0)));
+        }
     }
 
     #[test]
@@ -1196,6 +1257,30 @@ mod tests {
         assert!(sheet.cancel().is_some());
         assert_eq!(sheet.tiles, before);
         assert_eq!((sheet.cancel(), sheet.pen_up()), (None, (None, Vec::new())));
+    }
+
+    /// Über viele Kacheln geschoben steht am Ende nur der letzte Abdruck da.
+    #[test]
+    fn moving_a_stamp_leaves_no_trace() {
+        let print = Stamp::text("Am7").print(52.0).unwrap();
+        let line = [(200.0, 250.0), (300.0, 260.0)];
+        let (mut moved, mut direct) = (sheet(), sheet());
+        for sheet in [&mut moved, &mut direct] {
+            draw(sheet, RED, &line);
+        }
+        for step in 0..60 {
+            let step = f64::from(step);
+            moved.stamp(Layer::Red, &print, 100.0 + 9.0 * step, 240.0 + 5.0 * step);
+        }
+        moved.stamp(Layer::Red, &print, 256.0, 256.0);
+        direct.stamp(Layer::Red, &print, 256.0, 256.0);
+        assert_eq!(moved.pen_up().1, direct.pen_up().1);
+        assert!(moved.tiles == direct.tiles);
+
+        moved.undo().unwrap();
+        let mut clean = sheet();
+        draw(&mut clean, RED, &line);
+        assert!(moved.tiles == clean.tiles);
     }
 
     #[test]

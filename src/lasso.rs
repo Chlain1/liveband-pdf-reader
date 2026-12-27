@@ -91,6 +91,8 @@ impl Loop {
         };
         let half = |within: usize, all: usize| within * 2 >= all;
         let mut seen = vec![false; ink.len()];
+        // Jede Stelle nur einmal vormerken, sonst sind es bei Schraffuren Millionen.
+        let mut queued = vec![false; ink.len()];
         let mut found = Vec::new();
         for start in self.inked(ink, width) {
             // Ein Stück nach dem anderen, bis nichts mehr in der Nähe ist.
@@ -124,7 +126,9 @@ impl Loop {
                     continue;
                 }
                 let near = edge.into_iter().flat_map(|at| around(at, NEAR));
-                starts.extend(near.filter(|at| ink[*at] > 0 && !seen[*at]));
+                starts.extend(near.filter(|at| {
+                    ink[*at] > 0 && !seen[*at] && !std::mem::replace(&mut queued[*at], true)
+                }));
                 if half(inside, piece.len()) {
                     single.extend_from_slice(&piece);
                 }

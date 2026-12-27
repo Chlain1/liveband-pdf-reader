@@ -1,8 +1,9 @@
 //! Oberfläche der Bibliothek: Songs, Setlists und Inhalt einer Setlist.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -24,6 +25,8 @@ const CONFIRM: &str = "confirm";
 const DELETE: &str = "delete";
 /// Kleinstes Maß für Touch-Ziele.
 pub const TOUCH: i32 = 44;
+/// Zwei Berührungen so kurz nacheinander sind ein Versehen.
+const DOUBLE_TAP: Duration = Duration::from_millis(500);
 
 /// Ein Song, wie ihn die Notenansicht braucht.
 pub struct Track {
@@ -314,6 +317,8 @@ impl LibraryView {
                     let result = this.library.borrow().update_song(&song);
                     this.check(result);
                     this.refresh_songs();
+                    // Mit neuem Titel kann er woanders stehen.
+                    focus_row(&this.songs.list, this.songs.place(song.id).unwrap_or(0));
                 }
             ),
         );
@@ -343,9 +348,11 @@ impl LibraryView {
                 #[weak(rename_to = this)]
                 self,
                 move || {
+                    let place = this.songs.place(id).unwrap_or(0);
                     let result = this.library.borrow_mut().delete_song(id);
                     this.check(result);
                     this.refresh_songs();
+                    focus_row(&this.songs.list, place);
                     this.refresh_setlists();
                 }
             ),
@@ -400,7 +407,14 @@ impl LibraryView {
     }
 
     async fn import(self: &Rc<Self>, files: Vec<gio::File>, again: bool) {
+        // Ohne Sperre ließe sich derselbe Import gleich noch einmal starten.
+        let waiting = self.show_waiting(if files.len() == 1 {
+            "PDF wird importiert …"
+        } else {
+            "PDFs werden importiert …"
+        });
         let mut imported = 0;
+        let mut failed = Vec::new();
         // Schon vorhandene PDFs und die Titel ihrer Songs.
         let (mut known, mut titles) = (Vec::new(), Vec::new());
         for file in files {
@@ -418,15 +432,19 @@ impl LibraryView {
             let result = prepared.and_then(|import| self.library.borrow_mut().add(import));
             match result {
                 Ok(()) => imported += 1,
-                Err(message) => self.toast(&format!("{}: {message}", name.display())),
+                Err(message) => failed.push(format!("{}: {message}", name.display())),
             }
         }
+        waiting.force_close();
         match imported {
             0 => {}
             1 => self.toast("1 PDF importiert"),
             count => self.toast(&format!("{count} PDFs importiert")),
         }
         self.refresh_songs();
+        if !failed.is_empty() {
+            self.alert("Nicht importiert", &shortened(&failed, "\n"));
+        }
         if !known.is_empty() {
             self.ask_import_again(known, &titles);
         }
@@ -435,11 +453,11 @@ impl LibraryView {
     /// Titel des Songs, der genau dieses PDF schon hat.
     async fn title_of_copy(&self, file: &gio::File, folder: PathBuf) -> Option<String> {
         let path = file.path()?;
-        let id = gio::spawn_blocking(move || library::find_copy(&path, &folder))
+        let ids = gio::spawn_blocking(move || library::find_copies(&path, &folder))
             .await
-            .ok()??;
+            .ok()?;
         let songs = self.library.borrow().songs().ok()?;
-        let song = songs.into_iter().find(|song| song.id == id)?;
+        let song = songs.into_iter().find(|song| ids.contains(&song.id))?;
         Some(song.title)
     }
 
@@ -452,9 +470,10 @@ impl LibraryView {
                 format!("Das PDF ist schon als „{title}“ in der Bibliothek."),
             )
         } else {
+            let titles: Vec<_> = titles.iter().map(|title| format!("„{title}“")).collect();
             (
                 format!("{} PDFs noch einmal importieren?", titles.len()),
-                format!("Schon in der Bibliothek: {}.", shortened(titles)),
+                format!("Schon in der Bibliothek: {}.", shortened(&titles, ", ")),
             )
         };
         let dialog = self.confirm(
@@ -552,6 +571,7 @@ impl LibraryView {
             content,
             play,
             share,
+            removed: Cell::new(None),
         });
         page.play.connect_clicked(glib::clone!(
             #[weak(rename_to = this)]
@@ -646,10 +666,16 @@ impl LibraryView {
                 #[weak]
                 page,
                 move |_| {
+                    // Beim doppelten Tippen liegt schon der nächste Song unter dem Finger.
+                    let now = Instant::now();
+                    let last = page.removed.replace(Some(now));
+                    if last.is_some_and(|last| now - last < DOUBLE_TAP) {
+                        return;
+                    }
                     let result = this.library.borrow().remove_entry(id);
                     this.check(result);
                     this.refresh_entries(&page);
-                    page.focus(index);
+                    focus_row(&page.list, index);
                 }
             ));
             for button in [&up, &down, &remove] {
@@ -675,7 +701,7 @@ impl LibraryView {
         let result = self.library.borrow_mut().move_entry(page.id, from, to);
         self.check(result);
         self.refresh_entries(page);
-        page.focus(to);
+        focus_row(&page.list, to);
     }
 
     fn play_setlist(&self, id: i64, start: Step) {
@@ -943,6 +969,16 @@ impl LibraryView {
         message: &str,
         work: impl FnOnce() -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
+        let dialog = self.show_waiting(message);
+        let result = gio::spawn_blocking(work)
+            .await
+            .unwrap_or_else(|_| Err("Unerwarteter Fehler".into()));
+        dialog.force_close();
+        result
+    }
+
+    /// Sperrt die Bedienung, bis der Dialog mit `force_close` zugeht.
+    fn show_waiting(&self, message: &str) -> adw::Dialog {
         let content = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(18)
@@ -963,11 +999,7 @@ impl LibraryView {
             .child(&content)
             .build();
         dialog.present(Some(&self.navigation));
-        let result = gio::spawn_blocking(work)
-            .await
-            .unwrap_or_else(|_| Err("Unerwarteter Fehler".into()));
-        dialog.force_close();
-        result
+        dialog
     }
 
     /// Für Fehler, die niemand übersehen darf.
@@ -1071,28 +1103,28 @@ struct SetlistPage {
     content: gtk::Stack,
     play: gtk::Button,
     share: gtk::MenuButton,
+    /// Wann zuletzt ein Song herausgenommen wurde.
+    removed: Cell<Option<Instant>>,
 }
 
-impl SetlistPage {
-    /// Setzt den Fokus in der neu gefüllten Liste dorthin, wo gerade geändert
-    /// wurde. Sonst springt sie an den Anfang.
-    fn focus(&self, index: usize) {
-        let row = |index: usize| self.list.row_at_index(index.try_into().ok()?);
-        let Some(row) = row(index).or_else(|| row(index.checked_sub(1)?)) else {
-            return;
-        };
-        let viewport = self.list.ancestor(gtk::Viewport::static_type());
-        let viewport = viewport.and_downcast::<gtk::Viewport>();
-        // Die neue Zeile hat noch keinen Platz, zu dem GTK scrollen könnte.
-        let scroll = |on| {
-            if let Some(viewport) = &viewport {
-                viewport.set_scroll_to_focus(on);
-            }
-        };
-        scroll(false);
-        row.grab_focus();
-        scroll(true);
-    }
+/// Setzt den Fokus in einer neu gefüllten Liste dorthin, wo gerade geändert
+/// wurde. Sonst springt sie an den Anfang.
+fn focus_row(list: &gtk::ListBox, index: usize) {
+    let row = |index: usize| list.row_at_index(index.try_into().ok()?);
+    let Some(row) = row(index).or_else(|| row(index.checked_sub(1)?)) else {
+        return;
+    };
+    let viewport = list.ancestor(gtk::Viewport::static_type());
+    let viewport = viewport.and_downcast::<gtk::Viewport>();
+    // Die neue Zeile hat noch keinen Platz, zu dem GTK scrollen könnte.
+    let scroll = |on| {
+        if let Some(viewport) = &viewport {
+            viewport.set_scroll_to_focus(on);
+        }
+    };
+    scroll(false);
+    row.grab_focus();
+    scroll(true);
 }
 
 /// Songliste mit Suchfeld.
@@ -1146,8 +1178,15 @@ impl SongList {
         }
     }
 
+    fn place(&self, id: i64) -> Option<usize> {
+        self.songs.borrow().iter().position(|song| song.id == id)
+    }
+
     fn fill(&self, songs: Vec<Song>, decorate: impl Fn(&Song, &adw::ActionRow)) {
-        self.list.remove_all();
+        // `remove_all` würde auch „Nichts gefunden“ entfernen.
+        while let Some(row) = self.list.row_at_index(0) {
+            self.list.remove(&row);
+        }
         self.search.set_visible(!songs.is_empty());
         // Vor dem Füllen setzen: Der Filter läuft schon beim Anhängen.
         self.songs.replace(songs);
@@ -1160,18 +1199,13 @@ impl SongList {
     }
 }
 
-/// Aufzählung, die auch bei vielen Titeln kurz bleibt.
-fn shortened(titles: &[String]) -> String {
+/// Aufzählung, die auch bei vielen Einträgen kurz bleibt.
+fn shortened(entries: &[String], separator: &str) -> String {
     const MOST: usize = 5;
-    let names: Vec<String> = titles
-        .iter()
-        .take(MOST)
-        .map(|title| format!("„{title}“"))
-        .collect();
-    let names = names.join(", ");
-    match titles.len().saturating_sub(MOST) {
-        0 => names,
-        more => format!("{names} und {more} weitere"),
+    let shown = entries[..entries.len().min(MOST)].join(separator);
+    match entries.len().saturating_sub(MOST) {
+        0 => shown,
+        more => format!("{shown} und {more} weitere"),
     }
 }
 
@@ -1190,10 +1224,11 @@ fn local_path(file: &gio::File) -> Result<PathBuf, String> {
     file.path().ok_or_else(|| "Keine lokale Datei".into())
 }
 
-pub fn show_toast(toasts: &adw::ToastOverlay, message: &str) {
+pub fn show_toast(toasts: &adw::ToastOverlay, message: &str) -> adw::Toast {
     let toast = adw::Toast::new(message);
     toast.set_use_markup(false);
-    toasts.add_toast(toast);
+    toasts.add_toast(toast.clone());
+    toast
 }
 
 pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {

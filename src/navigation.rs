@@ -75,6 +75,11 @@ impl Navigation {
         self.current
     }
 
+    /// Seitenfolgen aller Songs.
+    pub fn orders(&self) -> &[Vec<usize>] {
+        &self.orders
+    }
+
     /// Seitenfolge des aktuellen Songs.
     pub fn order(&self) -> &[usize] {
         self.current.map_or(&[], |at| &self.orders[at.song])
@@ -156,22 +161,19 @@ impl Navigation {
     /// Eine Stelle zurück, am Songanfang das Ende des vorigen Songs.
     pub fn preceding(&self) -> Option<Step> {
         let at = self.current?;
-        let last = |song: usize, end: usize| {
-            let at = Step {
-                song,
-                index: end - 1,
-            };
-            Step {
-                index: self.range_at(at).start,
-                ..at
-            }
-        };
         match self.range_at(at).start {
+            // Die letzte Seite, nicht der Anfang ihres Paars: Ob der Song dafür zu
+            // breit ist, zeigt sich vielleicht erst beim Rendern.
             0 => {
                 let song = self.previous_song()?.song;
-                Some(last(song, self.orders[song].len()))
+                let index = self.orders[song].len() - 1;
+                Some(Step { song, index })
             }
-            start => Some(last(at.song, start)),
+            start => {
+                let index = start - 1;
+                let index = self.range_at(Step { index, ..at }).start;
+                Some(Step { index, ..at })
+            }
         }
     }
 
@@ -247,8 +249,10 @@ impl Navigation {
     pub fn set_wide(&mut self, song: usize) -> bool {
         let new = !self.wide.contains(&song);
         if new {
+            // Einen halben Schritt nimmt das nur zurück, wenn hier zwei Seiten standen.
+            let halved = self.pairs && self.current.is_some_and(|at| at.song == song);
+            self.turned &= !halved;
             Rc::make_mut(&mut self.wide).insert(song);
-            self.turned = false;
         }
         new
     }
@@ -446,6 +450,35 @@ mod tests {
         assert!(!nav.set_wide(0));
         let last = View::Pair(page(1, 0), Some(page(1, 1)));
         assert_eq!(there_and_back(&mut nav), [one(0, 0), one(0, 1), last]);
+    }
+
+    /// Ob ein Song zu breit für Paare ist, zeigt sich erst beim Rendern.
+    #[test]
+    fn going_back_into_a_wide_song_ends_on_its_last_page() {
+        let mut nav = songs(&[2, 1], 1);
+        nav.set_pairs(true);
+        assert!(nav.back());
+        assert_eq!(nav.view(), Some(pair(0, 1)));
+        nav.set_wide(0);
+        assert_eq!(nav.view(), Some(one(0, 1)));
+    }
+
+    #[test]
+    fn wide_pages_do_not_undo_a_half_step() {
+        let mut nav = songs(&[2, 1], 0);
+        nav.set_halves(true);
+        nav.forward();
+        nav.set_wide(0);
+        nav.set_wide(1);
+        assert_eq!(nav.view(), Some(halves(1, 0)));
+
+        // Zu zweit nebeneinander gibt es ihn danach nicht mehr.
+        let mut nav = songs(&[4], 0);
+        nav.set_halves(true);
+        nav.set_pairs(true);
+        nav.forward();
+        nav.set_wide(0);
+        assert_eq!(nav.view(), Some(one(0, 0)));
     }
 
     #[test]

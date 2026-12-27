@@ -45,6 +45,9 @@ pub fn connect(
     // Kommt ein zweiter Finger dazu, meldet GTK erst den Beginn des Zoomens und
     // dann das Ende des Wischens. Das zählt dann nicht mehr.
     let pinched = Rc::new(Cell::new(false));
+    // Wer eine vergrößerte Seite verschiebt, wischt nicht, auch wenn dabei geblättert
+    // wird. Ebenso wenig zählt, was GNOME abbricht, etwa weil der Stift näher kommt.
+    let spent = Rc::new(Cell::new(false));
 
     let drag = gtk::GestureDrag::new();
     drag.set_touch_only(true);
@@ -53,8 +56,11 @@ pub fn connect(
         view,
         #[strong]
         pinched,
+        #[strong]
+        spent,
         move |_, _, _| {
             pinched.set(false);
+            spent.set(view.is_zoomed());
             view.grab_page();
         }
     ));
@@ -69,6 +75,12 @@ pub fn connect(
             }
         }
     ));
+    // Kommt vor `drag_end`.
+    drag.connect_cancel(glib::clone!(
+        #[strong]
+        spent,
+        move |_, _| spent.set(true)
+    ));
     drag.connect_drag_end(glib::clone!(
         #[weak]
         view,
@@ -78,9 +90,8 @@ pub fn connect(
             if pinched.get() {
                 return;
             }
-            let zoomed = view.is_zoomed();
             view.release_page();
-            if !zoomed && is_swipe(x, y) {
+            if !spent.get() && is_swipe(x, y) {
                 swiped(x < 0.0);
             }
         }
@@ -130,8 +141,15 @@ pub fn connect_swipe(widget: &impl IsA<gtk::Widget>, swiped: impl Fn(bool) + 'st
             drag.set_state(gtk::EventSequenceState::Claimed);
         }
     });
+    // Von GNOME abgebrochen ist es kein Wischen. Kommt vor `drag_end`.
+    let canceled = Rc::new(Cell::new(false));
+    drag.connect_cancel(glib::clone!(
+        #[strong]
+        canceled,
+        move |_, _| canceled.set(true)
+    ));
     drag.connect_drag_end(move |_, x, y| {
-        if is_swipe(x, y) {
+        if !canceled.take() && is_swipe(x, y) {
             swiped(x < 0.0);
         }
     });

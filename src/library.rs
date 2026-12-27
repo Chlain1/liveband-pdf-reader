@@ -211,13 +211,12 @@ impl Library {
         finish_replacing(data).map_err(text)?;
         remove(fs::remove_dir_all(data.join(TEMPORARY))).map_err(text)?;
         fs::create_dir_all(&folder).map_err(text)?;
-        let db = Connection::open(data.join(DATABASE)).map_err(text)?;
-        db.pragma_update(None, "foreign_keys", true).map_err(text)?;
-        // Speichert nach jedem Strich mit einem statt mehreren Zugriffen auf die Platte.
-        db.pragma_update(None, "journal_mode", "wal")
-            .map_err(text)?;
-        let version: i64 = db
-            .pragma_query_value(None, "user_version", |row| row.get(0))
+        remove_old_imports(&folder);
+        let file = data.join(DATABASE);
+        // Bei voller Platte fehlt der Platz für die gemeinsame Hilfsdatei. Allein geht
+        // es ohne sie, dann sind die Noten wenigstens zu lesen.
+        let (db, version) = connect(&file, false)
+            .or_else(|_| connect(&file, true))
             .map_err(text)?;
         let missing = usize::try_from(version)
             .ok()
@@ -276,7 +275,7 @@ impl Library {
 
     /// Übernimmt die Setlist aus einer weitergegebenen Bibliothek. Deren PDFs ziehen
     /// hierher um. `known` nennt zu Songs von dort die hier schon vorhandenen.
-    pub fn adopt(&mut self, shared: &Self, known: &HashMap<i64, i64>) -> Result<Added> {
+    pub fn adopt(&mut self, shared: &Self, known: &HashMap<i64, Vec<i64>>) -> Result<Added> {
         let mut moved = Vec::new();
         let result = self.adopt_into(shared, known, &mut moved);
         if result.is_err() {
@@ -290,18 +289,27 @@ impl Library {
     fn adopt_into(
         &mut self,
         shared: &Self,
-        known: &HashMap<i64, i64>,
+        known: &HashMap<i64, Vec<i64>>,
         moved: &mut Vec<PathBuf>,
     ) -> Result<Added> {
         let setlist = shared.setlists()?.pop().ok_or("Die Setlist fehlt")?;
-        let here: Vec<i64> = self.songs()?.iter().map(|song| song.id).collect();
+        let here = self.songs()?;
         let folder = self.folder.clone();
         let transaction = self.db.transaction().map_err(text)?;
         // Kennung dort und hier.
         let mut ids = HashMap::new();
         for song in shared.songs()? {
-            if let Some(id) = known.get(&song.id).filter(|id| here.contains(id)) {
-                ids.insert(song.id, *id);
+            // Aus einem Liederbuch gibt es dasselbe PDF mehrmals, je Song mit eigener
+            // Seitenfolge. Derselbe Song ist es nur, wenn Titel oder Folge passen.
+            let copies = known.get(&song.id).map_or(&[][..], Vec::as_slice);
+            let same = here
+                .iter()
+                .filter(|own| copies.contains(&own.id))
+                .map(|own| (own.title == song.title, own.order == song.order, own.id))
+                .filter(|(title, order, _)| *title || *order)
+                .max();
+            if let Some((.., id)) = same {
+                ids.insert(song.id, id);
                 continue;
             }
             transaction
@@ -344,6 +352,7 @@ impl Library {
                 )
                 .map_err(text)?;
         }
+        sync_folder(&folder);
         transaction.commit().map_err(text)?;
         Ok(Added {
             setlist: setlist.name,
@@ -420,6 +429,7 @@ impl Library {
             .join(format!("{}.pdf", transaction.last_insert_rowid()));
         // Erst die Datei, dann der Eintrag: Kein Eintrag ohne PDF.
         fs::rename(&import.copy, target).map_err(text)?;
+        sync_folder(&self.folder);
         transaction.commit().map_err(text)
     }
 
@@ -682,17 +692,20 @@ fn save_tile(db: &Connection, song: i64, page: usize, key: Key, mask: &[u8]) -> 
     .map_err(text)
 }
 
-/// Kennung des Songs, dessen PDF in `folder` genau denselben Inhalt hat. Darf im
+/// Kennungen aller Songs, deren PDF in `folder` genau denselben Inhalt hat. Darf im
 /// Hintergrund laufen.
-pub fn find_copy(source: &Path, folder: &Path) -> Option<i64> {
-    let size = fs::metadata(source).ok()?.len();
-    fs::read_dir(folder).ok()?.flatten().find_map(|entry| {
+pub fn find_copies(source: &Path, folder: &Path) -> Vec<i64> {
+    let (Ok(own), Ok(entries)) = (fs::metadata(source), fs::read_dir(folder)) else {
+        return Vec::new();
+    };
+    let copies = entries.flatten().filter_map(|entry| {
         let name = entry.file_name();
         let id = name.to_str()?.strip_suffix(".pdf")?.parse().ok()?;
-        let same = entry.metadata().ok()?.len() == size
+        let same = entry.metadata().ok()?.len() == own.len()
             && same_content(source, &entry.path()).unwrap_or(false);
         same.then_some(id)
-    })
+    });
+    copies.collect()
 }
 
 /// Vergleicht stückweise, denn Scans können groß sein.
@@ -720,6 +733,19 @@ fn starts_like_a_pdf(path: &Path) -> io::Result<bool> {
     let mut start = Vec::new();
     fs::File::open(path)?.take(1024).read_to_end(&mut start)?;
     Ok(start.windows(5).any(|bytes| bytes == b"%PDF-"))
+}
+
+/// Löscht Kopien, die beim Beenden mitten im Import liegen blieben. Laufende Importe
+/// dieser App tragen ihre Prozessnummer im Namen und bleiben.
+fn remove_old_imports(folder: &Path) {
+    let own = format!("import-{}-", std::process::id());
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("import-") && name.ends_with(".tmp") && !name.starts_with(&own) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Prüft und kopiert ein PDF nach `folder`. Darf im Hintergrund laufen.
@@ -752,6 +778,21 @@ pub fn prepare_import(source: &Path, folder: &Path) -> Result<Import> {
     Ok(Import { copy, title, pages })
 }
 
+/// Öffnet die Datenbank und liest ihre Version.
+fn connect(file: &Path, alone: bool) -> rusqlite::Result<(Connection, i64)> {
+    let db = Connection::open(file)?;
+    if alone {
+        db.pragma_update(None, "locking_mode", "exclusive")?;
+    }
+    db.pragma_update(None, "foreign_keys", true)?;
+    // Speichert nach jedem Strich mit einem statt mehreren Zugriffen auf die Platte.
+    db.pragma_update(None, "journal_mode", "wal")?;
+    // In KB. Sonst behält SQLite bis zu 2 MB, die auch das System schon vorhält.
+    db.pragma_update(None, "cache_size", -256)?;
+    let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    Ok((db, version))
+}
+
 /// Setzt ein geprüftes Backup an die Stelle der Bibliothek. Nach einem Absturz
 /// geht es beim nächsten Öffnen hier weiter.
 fn finish_replacing(data: &Path) -> io::Result<()> {
@@ -768,6 +809,12 @@ fn finish_replacing(data: &Path) -> io::Result<()> {
         fs::rename(new.join(PDFS), data.join(PDFS))?;
     }
     remove(fs::remove_dir_all(new))
+}
+
+/// Sichert neue Namen in einem Ordner auf die Platte. Das Sichern der Datei selbst
+/// genügt dafür nicht. Dateisysteme, die das nicht können, bleiben, wie sie sind.
+pub fn sync_folder(folder: &Path) {
+    let _ = fs::File::open(folder).and_then(|folder| folder.sync_all());
 }
 
 /// Was schon fehlt, muss nicht gelöscht werden.
@@ -899,18 +946,36 @@ pub mod tests {
 
         let source = folder.0.join("Anderer Name.pdf");
         fs::write(&source, &content).unwrap();
-        assert_eq!(find_copy(&source, library.folder()), Some(song.id));
+        assert_eq!(find_copies(&source, library.folder()), [song.id]);
 
         // Ein Byte anders, ein Byte länger, gar nicht da.
         content[99_999] = 8;
         fs::write(&source, &content).unwrap();
-        assert_eq!(find_copy(&source, library.folder()), None);
+        assert_eq!(find_copies(&source, library.folder()), [0_i64; 0]);
         content[99_999] = 7;
         content.push(7);
         fs::write(&source, &content).unwrap();
-        assert_eq!(find_copy(&source, library.folder()), None);
+        assert_eq!(find_copies(&source, library.folder()), [0_i64; 0]);
         fs::remove_file(&source).unwrap();
-        assert_eq!(find_copy(&source, library.folder()), None);
+        assert_eq!(find_copies(&source, library.folder()), [0_i64; 0]);
+    }
+
+    #[test]
+    fn remains_of_an_interrupted_import_disappear() {
+        let folder = Folder::new("remains");
+        let library = with_songs(&folder, &["A"]);
+        let old = library.folder().join("import-1-0.tmp");
+        let running = format!("import-{}-9.tmp", std::process::id());
+        let running = library.folder().join(running);
+        fs::write(&old, "alt").unwrap();
+        fs::write(&running, "neu").unwrap();
+        let data = library.data().to_owned();
+        drop(library);
+
+        let library = Library::open(&data).unwrap();
+        assert!(!old.exists());
+        assert!(running.exists());
+        assert!(library.path(&library.songs().unwrap()[0]).exists());
     }
 
     #[test]
