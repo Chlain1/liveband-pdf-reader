@@ -1,11 +1,13 @@
 //! Oberfläche der Bibliothek: Songs, Setlists und Inhalt einer Setlist.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
 
+use crate::backup;
 use crate::library::{self, Direction, Library, Place, Song, State};
 use crate::navigation::Position;
 use crate::score_view::Source;
@@ -29,6 +31,7 @@ pub struct Track {
 }
 
 type Play = Box<dyn Fn(Vec<Track>, Position)>;
+type Command = fn(&Rc<LibraryView>);
 
 pub struct LibraryView {
     library: Rc<RefCell<Library>>,
@@ -81,6 +84,14 @@ impl LibraryView {
         let add = icon_button("list-add-symbolic", "PDFs importieren");
         header.pack_start(&add);
         header.pack_end(&dark_button());
+        let menu = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("Menü")
+            .valign(gtk::Align::Center)
+            .width_request(TOUCH)
+            .height_request(TOUCH)
+            .build();
+        header.pack_end(&menu);
         pages.connect_visible_child_name_notify(glib::clone!(
             #[weak]
             add,
@@ -124,9 +135,37 @@ impl LibraryView {
             this,
             move |_, _| this.refresh_setlists()
         ));
+        this.fill_menu(&menu);
         this.refresh_songs();
         this.refresh_setlists();
         this
+    }
+
+    fn fill_menu(self: &Rc<Self>, menu: &gtk::MenuButton) {
+        let items = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let commands: [(_, Command); 2] = [
+            ("Backup speichern …", Self::save_backup),
+            ("Backup einspielen …", Self::load_backup),
+        ];
+        for (label, command) in commands {
+            let item = gtk::Button::builder()
+                .child(&gtk::Label::builder().label(label).xalign(0.0).build())
+                .height_request(TOUCH)
+                .css_classes(["flat"])
+                .build();
+            item.connect_clicked(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                #[weak]
+                menu,
+                move |_| {
+                    menu.popdown();
+                    command(&this);
+                }
+            ));
+            items.append(&item);
+        }
+        menu.set_popover(Some(&gtk::Popover::builder().child(&items).build()));
     }
 
     pub fn widget(&self) -> &adw::NavigationView {
@@ -287,43 +326,50 @@ impl LibraryView {
             .title("PDFs importieren")
             .default_filter(&filter)
             .build();
-        let parent = self.navigation.root().and_downcast::<gtk::Window>();
+        let parent = self.window();
         glib::spawn_future_local(glib::clone!(
             #[strong(rename_to = this)]
             self,
             async move {
-                match dialog.open_multiple_future(parent.as_ref()).await {
-                    Ok(files) => {
-                        let files = files.iter::<gio::File>().flatten().collect();
-                        this.import(files).await;
-                    }
-                    Err(error)
-                        if error.matches(gtk::DialogError::Dismissed)
-                            || error.matches(gtk::DialogError::Cancelled) => {}
-                    Err(error) => this.toast(error.message()),
+                let files = dialog.open_multiple_future(parent.as_ref()).await;
+                if let Some(files) = this.chosen(files) {
+                    this.import(files.iter::<gio::File>().flatten().collect())
+                        .await;
                 }
             }
         ));
+    }
+
+    fn window(&self) -> Option<gtk::Window> {
+        self.navigation.root().and_downcast()
+    }
+
+    /// Auswahl aus einem Dateidialog. `None`, wenn er abgebrochen wurde.
+    fn chosen<T>(&self, result: Result<T, glib::Error>) -> Option<T> {
+        result
+            .inspect_err(|error| {
+                if !error.matches(gtk::DialogError::Dismissed)
+                    && !error.matches(gtk::DialogError::Cancelled)
+                {
+                    self.toast(error.message());
+                }
+            })
+            .ok()
     }
 
     async fn import(self: &Rc<Self>, files: Vec<gio::File>) {
         let mut imported = 0;
         for file in files {
             let folder = self.library.borrow().folder().to_owned();
-            let path = file.path();
-            let prepared = gio::spawn_blocking(move || {
-                let path = path.ok_or("Keine lokale Datei")?;
-                library::prepare_import(&path, &folder)
-            })
-            .await
-            .unwrap_or_else(|_| Err("Unerwarteter Fehler".into()));
+            let name = file.basename().unwrap_or_default();
+            let prepared =
+                gio::spawn_blocking(move || library::prepare_import(&local_path(&file)?, &folder))
+                    .await
+                    .unwrap_or_else(|_| Err("Unerwarteter Fehler".into()));
             let result = prepared.and_then(|import| self.library.borrow_mut().add(import));
             match result {
                 Ok(()) => imported += 1,
-                Err(message) => {
-                    let name = file.basename().unwrap_or_default();
-                    self.toast(&format!("{}: {message}", name.display()));
-                }
+                Err(message) => self.toast(&format!("{}: {message}", name.display())),
             }
         }
         match imported {
@@ -342,11 +388,7 @@ impl LibraryView {
         show_placeholder(&self.setlist_stack, setlists.is_empty());
         self.setlists.remove_all();
         for setlist in setlists {
-            let songs = match setlist.songs {
-                1 => "1 Song".to_owned(),
-                count => format!("{count} Songs"),
-            };
-            let row = song_row(&setlist.name, &songs);
+            let row = song_row(&setlist.name, &count(setlist.songs, "Song"));
             row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
             row.connect_activated(glib::clone!(
                 #[weak(rename_to = this)]
@@ -551,15 +593,155 @@ impl LibraryView {
             .present(Some(&self.navigation));
     }
 
-    /// Rückfrage vor dem Löschen. Eingabetaste und Schließen brechen ab.
+    // Backup
+
+    fn save_backup(self: &Rc<Self>) {
+        let today = glib::DateTime::now_local().and_then(|now| now.format("%Y-%m-%d"));
+        let name = today.map_or("Noten-Backup.tar".into(), |today| {
+            format!("Noten-Backup {today}.tar")
+        });
+        let dialog = gtk::FileDialog::builder()
+            .title("Backup speichern")
+            .initial_name(name)
+            .build();
+        let parent = self.window();
+        glib::spawn_future_local(glib::clone!(
+            #[strong(rename_to = this)]
+            self,
+            async move {
+                let Some(file) = this.chosen(dialog.save_future(parent.as_ref()).await) else {
+                    return;
+                };
+                let data = this.library.borrow().data().to_owned();
+                let saved = this
+                    .wait("Backup wird gespeichert …", move || {
+                        backup::save(&data, &local_path(&file)?)
+                    })
+                    .await;
+                match saved {
+                    Ok(()) => this.toast("Backup gespeichert"),
+                    Err(message) => this.alert("Backup nicht gespeichert", &message),
+                }
+            }
+        ));
+    }
+
+    fn load_backup(self: &Rc<Self>) {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Backups"));
+        filter.add_pattern("*.tar");
+        let dialog = gtk::FileDialog::builder()
+            .title("Backup einspielen")
+            .default_filter(&filter)
+            .build();
+        let parent = self.window();
+        glib::spawn_future_local(glib::clone!(
+            #[strong(rename_to = this)]
+            self,
+            async move {
+                let Some(file) = this.chosen(dialog.open_future(parent.as_ref()).await) else {
+                    return;
+                };
+                let data = this.library.borrow().data().to_owned();
+                let backup = this
+                    .wait("Backup wird geprüft …", move || {
+                        backup::read(&data, &local_path(&file)?)
+                    })
+                    .await;
+                match backup {
+                    Ok(backup) => this.ask_replace(backup),
+                    Err(message) => this.alert("Backup nicht eingespielt", &message),
+                }
+            }
+        ));
+    }
+
+    /// Verworfen wird das Backup mit dem Dialog.
+    fn ask_replace(self: &Rc<Self>, backup: backup::Backup) {
+        let songs = self.all_songs().len();
+        let setlists = self.library.borrow().setlists();
+        let setlists = self.check(setlists).unwrap_or_default().len();
+        let body = format!(
+            "Im Backup sind {} und {}. Es ersetzt deine jetzige Bibliothek mit {} und {} samt allen Anmerkungen. Das lässt sich nicht rückgängig machen.",
+            count(backup.songs, "Song"),
+            count(backup.setlists, "Setlist"),
+            count(songs, "Song"),
+            count(setlists, "Setlist"),
+        );
+        self.confirm(
+            "Bibliothek ersetzen?",
+            &body,
+            "Ersetzen",
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || {
+                    let replaced = this.library.borrow_mut().replace(backup.folder());
+                    match replaced {
+                        Ok(()) => this.toast("Backup eingespielt"),
+                        Err(message) => this.alert("Backup nicht eingespielt", &message),
+                    }
+                    this.refresh_songs();
+                    this.refresh_setlists();
+                }
+            ),
+        );
+    }
+
+    /// Arbeitet im Hintergrund und sperrt so lange die Bedienung.
+    async fn wait<T: Send + 'static>(
+        &self,
+        message: &str,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(18)
+            .margin_top(36)
+            .margin_bottom(36)
+            .margin_start(36)
+            .margin_end(36)
+            .build();
+        content.append(
+            &gtk::Spinner::builder()
+                .spinning(true)
+                .height_request(32)
+                .build(),
+        );
+        content.append(&gtk::Label::new(Some(message)));
+        let dialog = adw::Dialog::builder()
+            .can_close(false)
+            .child(&content)
+            .build();
+        dialog.present(Some(&self.navigation));
+        let result = gio::spawn_blocking(work)
+            .await
+            .unwrap_or_else(|_| Err("Unerwarteter Fehler".into()));
+        dialog.force_close();
+        result
+    }
+
+    /// Für Fehler, die niemand übersehen darf.
+    fn alert(&self, heading: &str, body: &str) {
+        let dialog = adw::AlertDialog::new(Some(heading), Some(body));
+        dialog.add_response(CANCEL, "OK");
+        dialog.present(Some(&self.navigation));
+    }
+
+    /// Rückfrage vor dem Löschen.
     fn confirm_delete(&self, name: &str, body: &str, done: impl Fn() + 'static) {
+        self.confirm(&format!("„{name}“ löschen?"), body, "Löschen", done);
+    }
+
+    /// Rückfrage, bevor etwas verloren geht. Eingabetaste und Schließen brechen ab.
+    fn confirm(&self, heading: &str, body: &str, action: &str, done: impl Fn() + 'static) {
         let dialog = adw::AlertDialog::builder()
-            .heading(format!("„{name}“ löschen?"))
+            .heading(heading)
             .body(body)
             .default_response(CANCEL)
             .close_response(CANCEL)
             .build();
-        dialog.add_responses(&[(CANCEL, "Abbrechen"), (DELETE, "Löschen")]);
+        dialog.add_responses(&[(CANCEL, "Abbrechen"), (DELETE, action)]);
         dialog.set_response_appearance(DELETE, adw::ResponseAppearance::Destructive);
         dialog.connect_response(Some(DELETE), move |_, _| done());
         dialog.present(Some(&self.navigation));
@@ -681,6 +863,16 @@ impl SongList {
             self.list.append(&row);
         }
     }
+}
+
+/// „1 Song“, „2 Songs“.
+fn count(number: usize, name: &str) -> String {
+    let plural = if number == 1 { "" } else { "s" };
+    format!("{number} {name}{plural}")
+}
+
+fn local_path(file: &gio::File) -> Result<PathBuf, String> {
+    file.path().ok_or_else(|| "Keine lokale Datei".into())
 }
 
 pub fn show_toast(toasts: &adw::ToastOverlay, message: &str) {

@@ -10,6 +10,14 @@ use rusqlite::{Connection, Row, params};
 use crate::annotations::{Change, Key, Layer};
 use crate::renderer;
 
+/// Inhalt des Datenordners.
+pub const DATABASE: &str = "library.db";
+const PDFS: &str = "pdfs";
+/// Halbfertiges Backup. Nach einem Absturz ist es wertlos.
+pub const TEMPORARY: &str = "backup.tmp";
+/// Fertig geprüftes Backup, das die Bibliothek ersetzen soll.
+const REPLACEMENT: &str = "backup.new";
+
 /// Schritte von einer Version der Datenbank zur nächsten.
 const VERSIONS: [&str; 3] = [
     "
@@ -137,14 +145,18 @@ pub struct Import {
 
 pub struct Library {
     db: Connection,
+    /// Ordner mit Datenbank und PDFs.
+    data: PathBuf,
     folder: PathBuf,
 }
 
 impl Library {
     pub fn open(data: &Path) -> Result<Self> {
-        let folder = data.join("pdfs");
+        let folder = data.join(PDFS);
+        finish_replacing(data).map_err(text)?;
+        remove(fs::remove_dir_all(data.join(TEMPORARY))).map_err(text)?;
         fs::create_dir_all(&folder).map_err(text)?;
-        let db = Connection::open(data.join("library.db")).map_err(text)?;
+        let db = Connection::open(data.join(DATABASE)).map_err(text)?;
         db.pragma_update(None, "foreign_keys", true).map_err(text)?;
         // Speichert nach jedem Strich mit einem statt mehreren Zugriffen auf die Platte.
         db.pragma_update(None, "journal_mode", "wal")
@@ -160,7 +172,42 @@ impl Library {
             db.execute_batch(&format!("BEGIN; {step} COMMIT;"))
                 .map_err(text)?;
         }
-        Ok(Self { db, folder })
+        let data = data.to_owned();
+        Ok(Self { db, data, folder })
+    }
+
+    pub fn data(&self) -> &Path {
+        &self.data
+    }
+
+    /// Schreibt eine vollständige Kopie der Datenbank in eine neue Datei.
+    pub fn copy_database(&self, target: &Path) -> Result<()> {
+        let target = target.to_str().ok_or("Ungültiger Pfad")?;
+        self.execute("VACUUM INTO ?1", [target])
+    }
+
+    /// Prüft, ob die Datenbank unbeschädigt ist.
+    pub fn check(&self) -> Result<()> {
+        let result: String = self
+            .db
+            .pragma_query_value(None, "quick_check", |row| row.get(0))
+            .map_err(text)?;
+        if result == "ok" { Ok(()) } else { Err(result) }
+    }
+
+    /// Ersetzt alles durch den Datenordner `new`, der danach verschwunden ist.
+    /// Dunkelmodus und Sperre bleiben, wie sie sind.
+    pub fn replace(&mut self, new: &Path) -> Result<()> {
+        let state = State {
+            place: None,
+            ..self.state()?
+        };
+        // Schließt die alte Datenbank, bevor ihre Datei verschwindet.
+        self.db = Connection::open_in_memory().map_err(text)?;
+        let moved = fs::rename(new, self.data.join(REPLACEMENT));
+        *self = Self::open(&self.data.clone())?;
+        moved.map_err(text)?;
+        self.save_state(&state)
     }
 
     pub fn folder(&self) -> &Path {
@@ -232,10 +279,7 @@ impl Library {
             .map_err(text)?;
         transaction.commit().map_err(text)?;
         // Erst der Eintrag, dann die Datei: Kein Eintrag ohne PDF.
-        match fs::remove_file(self.pdf(id)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(text(error)),
-            _ => Ok(()),
-        }
+        remove(fs::remove_file(self.pdf(id))).map_err(text)
     }
 
     /// In so vielen Setlists kommt der Song vor.
@@ -474,20 +518,46 @@ pub fn prepare_import(source: &Path, folder: &Path) -> Result<Import> {
     Ok(Import { copy, title, pages })
 }
 
-fn text(error: impl std::fmt::Display) -> String {
+/// Setzt ein geprüftes Backup an die Stelle der Bibliothek. Nach einem Absturz
+/// geht es beim nächsten Öffnen hier weiter.
+fn finish_replacing(data: &Path) -> io::Result<()> {
+    let new = data.join(REPLACEMENT);
+    if new.join(DATABASE).exists() {
+        // Reste der alten Datenbank würde SQLite sonst in die neue übernehmen.
+        for rest in ["wal", "shm"] {
+            remove(fs::remove_file(data.join(format!("{DATABASE}-{rest}"))))?;
+        }
+        fs::rename(new.join(DATABASE), data.join(DATABASE))?;
+    }
+    if new.join(PDFS).exists() {
+        remove(fs::remove_dir_all(data.join(PDFS)))?;
+        fs::rename(new.join(PDFS), data.join(PDFS))?;
+    }
+    remove(fs::remove_dir_all(new))
+}
+
+/// Was schon fehlt, muss nicht gelöscht werden.
+fn remove(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+pub fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use gtk::cairo;
 
     /// Eigener Ordner je Test, der am Ende verschwindet.
-    struct Folder(PathBuf);
+    pub struct Folder(pub PathBuf);
 
     impl Folder {
-        fn new(name: &str) -> Self {
+        pub fn new(name: &str) -> Self {
             let path = std::env::temp_dir()
                 .join(format!("liveband-library-{}-{name}", std::process::id()));
             fs::create_dir_all(&path).unwrap();
@@ -512,7 +582,7 @@ mod tests {
         }
     }
 
-    fn with_songs(folder: &Folder, titles: &[&str]) -> Library {
+    pub fn with_songs(folder: &Folder, titles: &[&str]) -> Library {
         let mut library = Library::open(&folder.0.join("data")).unwrap();
         for title in titles {
             let source = folder.pdf(&format!("{title}.pdf"), 1);
@@ -754,6 +824,27 @@ mod tests {
         state.place = None;
         library.save_state(&state).unwrap();
         assert_eq!(Library::open(&data).unwrap().state(), Ok(state));
+    }
+
+    #[test]
+    fn interrupted_replacing_is_finished() {
+        let (old, new) = (Folder::new("replace-old"), Folder::new("replace-new"));
+        drop(with_songs(&old, &["Alt", "Weg"]));
+        drop(with_songs(&new, &["Neu"]));
+        let data = old.0.join("data");
+        let waiting = data.join(REPLACEMENT);
+        fs::rename(new.0.join("data"), &waiting).unwrap();
+        // Abgestürzt, als erst die Datenbank an ihrem Platz war.
+        fs::rename(waiting.join(DATABASE), data.join(DATABASE)).unwrap();
+        fs::create_dir(data.join(TEMPORARY)).unwrap();
+
+        let library = Library::open(&data).unwrap();
+        let songs = library.songs().unwrap();
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].title, "Neu");
+        assert!(library.path(&songs[0]).exists());
+        assert_eq!(fs::read_dir(library.folder()).unwrap().count(), 1);
+        assert!(!waiting.exists() && !data.join(TEMPORARY).exists());
     }
 
     #[test]

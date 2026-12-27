@@ -1,0 +1,84 @@
+# Noten
+
+Noten-App für ein Linux-Tablet mit GNOME: PDFs verwalten, mit dem Stift
+beschriften und auf der Bühne mit den Pfeiltasten durchblättern. Alles läuft
+offline, die Original-PDFs bleiben unverändert.
+
+## Installation
+
+Für Arch Linux:
+
+```
+git clone https://github.com/Chlain1/liveband-pdf-reader.git
+cd liveband-pdf-reader
+./install.sh
+```
+
+Das Skript installiert fehlende Pakete über `pacman`, baut die App und legt den
+Starter „Noten“ im Anwendungsmenü an. Zum Aktualisieren:
+
+```
+git pull && ./install.sh
+```
+
+Auf anderen Distributionen genügt `cargo build --release`. Nötig sind Rust ab
+1.92, GTK ab 4.14, libadwaita ab 1.5, Poppler (GLib) und SQLite.
+
+## Bedienung
+
+### Bibliothek
+
+- **PDFs importieren:** Plus oben links. Die App legt eigene Kopien an.
+- **Titel und Interpret ändern oder Song löschen:** Stift neben dem Song.
+- **Setlist anlegen:** Reiter „Setlists“, dann Plus oben links.
+- **Setlist füllen und sortieren:** Setlist öffnen, Songs über das Plus
+  hinzufügen, mit den Pfeilen verschieben.
+- **Spielen:** Song antippen, in der Setlist auch über den Startknopf oben.
+
+### Noten
+
+| Eingabe | Wirkung |
+|---|---|
+| Pfeil rechts/links, Bild ab/auf | blättern, am Songende weiter zum nächsten Song |
+| Wischen | blättern |
+| Tippen | Leisten ein- und ausblenden |
+| Zwei Finger | vergrößern, danach mit einem Finger verschieben |
+| Stift | schreiben, dicker mit mehr Druck |
+| Radierer-Ende des Stifts | radieren |
+
+In der oberen Leiste stehen vier Farben, Textmarker, Radierer, Stiftstärke und
+Rückgängig (10 Schritte). Anmerkungen speichert die App von selbst.
+
+- **Schloss:** sperrt das Zeichnen, damit auf der Bühne nichts passiert.
+- **Mond:** Dunkelmodus mit hellen Noten auf Schwarz.
+
+Solange die App zu sehen ist, bleibt der Bildschirm an. Nach einem Absturz oder
+Neustart öffnet sie wieder dieselbe Seite.
+
+### Backup
+
+Im Menü der Bibliothek:
+
+- **Backup speichern:** packt Songs, Setlists, Anmerkungen und PDFs in eine
+  `.tar`-Datei, zum Beispiel auf einen USB-Stick.
+- **Backup einspielen:** ersetzt nach einer Rückfrage die ganze Bibliothek durch
+  das Backup.
+
+Die Daten liegen in `~/.local/share/liveband-pdf-reader`. Lässt sich die
+Bibliothek einmal nicht öffnen, benenne diesen Ordner um, starte die App neu und
+spiele das letzte Backup ein.
+
+## Entwicklung
+
+```
+cargo run -- --dev
+```
+
+Im Entwicklungsmodus zeichnet die Maus anstelle des Stifts, die rechte Maustaste
+tippt. Die App bleibt im Fenster und schreibt Renderzeiten auf die Konsole. Sie
+benutzt dieselbe Bibliothek wie die installierte App.
+
+- `cargo test`, `cargo clippy --all-targets` und `cargo fmt` vor jedem Commit
+- `cargo run --release --example stifttest` zeigt, was GTK von Stift und Fingern
+  meldet
+- `./check.sh` sammelt Systemdaten des Tablets, ohne etwas zu ändern
