@@ -12,12 +12,13 @@ const SWIPE: f64 = 60.0;
 /// So weit darf er sich beim Tippen bewegen.
 const TAP: f64 = 16.0;
 
-/// `swiped` bekommt `true` für vorwärts. Im Entwicklungsmodus tippt die rechte
-/// Maustaste, weil die linke zeichnet.
+/// `tapped` bekommt, das wievielte schnelle Tippen es ist, `swiped` bekommt `true`
+/// für vorwärts. Im Entwicklungsmodus tippt die rechte Maustaste, weil die linke
+/// zeichnet.
 pub fn connect(
     view: &ScoreView,
     dev: bool,
-    tapped: impl Fn() + 'static,
+    tapped: impl Fn(i32) + 'static,
     swiped: impl Fn(bool) + 'static,
 ) {
     let tap = gtk::GestureClick::new();
@@ -30,12 +31,12 @@ pub fn connect(
         pressed,
         move |_, _, x, y| pressed.set((x, y))
     ));
-    tap.connect_released(move |tap, _, x, y| {
+    tap.connect_released(move |tap, count, x, y| {
         // Der Stift zeichnet nur, und wer wischt, tippt nicht.
         let pen = tap.current_event().and_then(|event| event.device_tool());
         let start = pressed.get();
         if pen.is_none() && (x - start.0).hypot(y - start.1) <= TAP {
-            tapped();
+            tapped(count);
         }
     });
     view.add_controller(tap);

@@ -32,7 +32,7 @@ Auf anderen Distributionen genügt `cargo build --release`. Nötig sind Rust ab
 - **Titel und Interpret ändern oder Song löschen:** Stift neben dem Song.
 - **Setlist anlegen:** Reiter „Setlists“, dann Plus oben links.
 - **Setlist füllen und sortieren:** Setlist öffnen, Songs über das Plus
-  hinzufügen, mit den Pfeilen verschieben.
+  hinzufügen, am Griff links ziehen oder mit den Pfeilen verschieben.
 - **Spielen:** Song antippen, in der Setlist auch über den Startknopf oben.
 
 ### Noten
@@ -42,6 +42,7 @@ Auf anderen Distributionen genügt `cargo build --release`. Nötig sind Rust ab
 | Pfeil rechts/links, Bild ab/auf | blättern, am Songende weiter zum nächsten Song |
 | Wischen | blättern |
 | Tippen | Leisten ein- und ausblenden |
+| Doppelt tippen | zurück ins Vollbild |
 | Zwei Finger | vergrößern, danach mit einem Finger verschieben |
 | Stift | schreiben, dicker mit mehr Druck |
 | Radierer-Ende des Stifts | radieren |

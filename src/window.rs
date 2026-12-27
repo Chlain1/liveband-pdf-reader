@@ -163,14 +163,20 @@ impl Window {
                 glib::Propagation::Proceed
             }
         ));
-        // Tippen blendet die Leisten ein und aus, Wischen blättert.
+        // Tippen blendet die Leisten ein und aus, Wischen blättert. Doppelt tippen
+        // führt zurück ins Vollbild, falls es verloren ging.
         touch::connect(
             &this.view,
             dev,
             glib::clone!(
                 #[weak]
                 this,
-                move || this.show_bars(!this.bars.reveals_top_bars())
+                move |count| {
+                    this.show_bars(!this.bars.reveals_top_bars());
+                    if count == 2 && !this.dev && !this.window.is_fullscreen() {
+                        this.window.fullscreen();
+                    }
+                }
             ),
             glib::clone!(
                 #[weak]

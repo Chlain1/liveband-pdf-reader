@@ -8,6 +8,7 @@ mod margins;
 mod navigation;
 mod page_cache;
 mod renderer;
+mod reorder;
 mod score_view;
 mod tool_bar;
 mod touch;

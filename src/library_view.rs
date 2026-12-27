@@ -8,8 +8,9 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 
 use crate::backup;
-use crate::library::{self, Direction, Library, Place, Song, State};
+use crate::library::{self, Library, Place, Song, State};
 use crate::navigation::Position;
+use crate::reorder;
 use crate::score_view::Source;
 
 const SONGS: &str = "songs";
@@ -420,8 +421,9 @@ impl LibraryView {
 
     fn open_setlist(self: &Rc<Self>, id: i64, name: &str) {
         let list = boxed_list();
+        let scroller = column(&[list.upcast_ref()]);
         let content = with_placeholder(
-            &column(&[list.upcast_ref()]),
+            &scroller,
             "Noch keine Songs in der Setlist",
             "Mit dem Plus oben fügst du Songs hinzu.",
         );
@@ -454,6 +456,17 @@ impl LibraryView {
             page,
             move |_| this.pick_songs(&page)
         ));
+        reorder::connect(
+            &page.list,
+            &scroller,
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                #[weak]
+                page,
+                move |from, to| this.move_entry(&page, from, to)
+            ),
+        );
         let title = name.to_owned();
         delete.connect_clicked(glib::clone!(
             #[weak(rename_to = this)]
@@ -494,20 +507,40 @@ impl LibraryView {
                 &format!("{}. {}", index + 1, entry.song.title),
                 &entry.song.artist,
             );
+            row.add_prefix(&reorder::grip());
             let id = entry.id;
             let setlist = page.id;
             let up = icon_button("go-up-symbolic", "Nach oben");
             up.set_sensitive(index > 0);
-            self.on_entry_button(page, &up, move |library| {
-                library.move_entry(setlist, id, Direction::Up)
-            });
+            up.connect_clicked(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                #[weak]
+                page,
+                move |_| this.move_entry(&page, index, index - 1)
+            ));
             let down = icon_button("go-down-symbolic", "Nach unten");
             down.set_sensitive(index < last);
-            self.on_entry_button(page, &down, move |library| {
-                library.move_entry(setlist, id, Direction::Down)
-            });
+            down.connect_clicked(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                #[weak]
+                page,
+                move |_| this.move_entry(&page, index, index + 1)
+            ));
             let remove = icon_button("list-remove-symbolic", "Aus der Setlist nehmen");
-            self.on_entry_button(page, &remove, move |library| library.remove_entry(id));
+            remove.connect_clicked(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                #[weak]
+                page,
+                move |_| {
+                    let result = this.library.borrow().remove_entry(id);
+                    this.check(result);
+                    this.refresh_entries(&page);
+                    page.focus(index);
+                }
+            ));
             for button in [&up, &down, &remove] {
                 button.add_css_class("flat");
                 row.add_suffix(button);
@@ -527,23 +560,11 @@ impl LibraryView {
         }
     }
 
-    fn on_entry_button(
-        self: &Rc<Self>,
-        page: &Rc<SetlistPage>,
-        button: &gtk::Button,
-        change: impl Fn(&mut Library) -> Result<(), String> + 'static,
-    ) {
-        button.connect_clicked(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            #[weak]
-            page,
-            move |_| {
-                let result = change(&mut this.library.borrow_mut());
-                this.check(result);
-                this.refresh_entries(&page);
-            }
-        ));
+    fn move_entry(self: &Rc<Self>, page: &Rc<SetlistPage>, from: usize, to: usize) {
+        let result = self.library.borrow_mut().move_entry(page.id, from, to);
+        self.check(result);
+        self.refresh_entries(page);
+        page.focus(to);
     }
 
     fn play_setlist(&self, id: i64, start: Position) {
@@ -798,6 +819,28 @@ struct SetlistPage {
     list: gtk::ListBox,
     content: gtk::Stack,
     play: gtk::Button,
+}
+
+impl SetlistPage {
+    /// Setzt den Fokus in der neu gefüllten Liste dorthin, wo gerade geändert
+    /// wurde. Sonst springt sie an den Anfang.
+    fn focus(&self, index: usize) {
+        let row = |index: usize| self.list.row_at_index(index.try_into().ok()?);
+        let Some(row) = row(index).or_else(|| row(index.checked_sub(1)?)) else {
+            return;
+        };
+        let viewport = self.list.ancestor(gtk::Viewport::static_type());
+        let viewport = viewport.and_downcast::<gtk::Viewport>();
+        // Die neue Zeile hat noch keinen Platz, zu dem GTK scrollen könnte.
+        let scroll = |on| {
+            if let Some(viewport) = &viewport {
+                viewport.set_scroll_to_focus(on);
+            }
+        };
+        scroll(false);
+        row.grab_focus();
+        scroll(true);
+    }
 }
 
 /// Songliste mit Suchfeld.

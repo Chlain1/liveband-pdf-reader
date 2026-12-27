@@ -129,12 +129,6 @@ pub struct Place {
     pub page: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Direction {
-    Up,
-    Down,
-}
-
 /// Geprüfte Kopie eines PDFs, die noch nicht in der Bibliothek steht.
 #[derive(Debug)]
 pub struct Import {
@@ -355,20 +349,15 @@ impl Library {
         self.execute("DELETE FROM setlist_entries WHERE id = ?1", [entry])
     }
 
-    /// Tauscht den Platz mit dem Nachbarn. Am Rand passiert nichts.
-    pub fn move_entry(&mut self, setlist: i64, entry: i64, direction: Direction) -> Result<()> {
+    /// Verschiebt einen Platz der Setlist, gezählt ab 0. Die Songs dazwischen
+    /// rücken nach.
+    pub fn move_entry(&mut self, setlist: i64, from: usize, to: usize) -> Result<()> {
         let mut order: Vec<i64> = self.entries(setlist)?.iter().map(|e| e.id).collect();
-        let Some(from) = order.iter().position(|id| *id == entry) else {
+        if from.max(to) >= order.len() {
             return Ok(());
-        };
-        let to = match direction {
-            Direction::Up => from.checked_sub(1),
-            Direction::Down => Some(from + 1).filter(|to| *to < order.len()),
-        };
-        let Some(to) = to else {
-            return Ok(());
-        };
-        order.swap(from, to);
+        }
+        let entry = order.remove(from);
+        order.insert(to, entry);
 
         let transaction = self.db.transaction().map_err(text)?;
         for (position, id) in (1_i64..).zip(&order) {
@@ -666,17 +655,17 @@ pub mod tests {
         assert_eq!(library.setlists().unwrap()[1].songs, 4);
 
         let entries = library.entries(list).unwrap();
-        library
-            .move_entry(list, entries[2].id, Direction::Up)
-            .unwrap();
+        library.move_entry(list, 2, 1).unwrap();
         assert_eq!(titles(&library, list), ["A", "C", "B", "A"]);
-        library
-            .move_entry(list, entries[0].id, Direction::Up)
-            .unwrap();
-        library
-            .move_entry(list, entries[3].id, Direction::Down)
-            .unwrap();
+        // Über mehrere Plätze, die Songs dazwischen rücken nach.
+        library.move_entry(list, 1, 3).unwrap();
+        assert_eq!(titles(&library, list), ["A", "B", "A", "C"]);
+        library.move_entry(list, 3, 1).unwrap();
+        // Plätze, die es nicht gibt, ändern nichts.
+        library.move_entry(list, 3, 4).unwrap();
+        library.move_entry(list, 9, 0).unwrap();
         assert_eq!(titles(&library, list), ["A", "C", "B", "A"]);
+        assert_eq!(titles(&library, other), ["C"]);
 
         library.remove_entry(entries[0].id).unwrap();
         library.add_entry(list, songs[1].id).unwrap();
