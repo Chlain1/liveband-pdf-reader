@@ -1,4 +1,5 @@
 mod annotations;
+mod contact;
 mod library;
 mod library_view;
 mod navigation;

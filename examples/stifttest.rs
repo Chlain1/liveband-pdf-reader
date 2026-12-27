@@ -1,13 +1,14 @@
 //! Prüft auf dem Tablet, ob GTK Stift (mit Druck) und Finger getrennt meldet.
 //!
 //! Start: `cargo run --release --example stifttest` (mit `-- --dev` zählt die
-//! Maus als Stift). Beim Schließen steht eine Zusammenfassung im Terminal.
+//! Maus als Stift). Beim Schließen steht eine Zusammenfassung im Terminal, auch
+//! wie der Druck beim Abheben der letzten Striche fiel.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::{cairo, gdk, glib};
+use gtk::{cairo, gdk, glib, glib::translate::IntoGlib};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Input {
@@ -30,6 +31,8 @@ struct Report {
     eraser: u32,
     finger: u32,
     pressure: Option<(f64, f64)>,
+    /// Je Strich Zeit in Millisekunden und Druck.
+    strokes: Vec<Vec<(u32, f64)>>,
 }
 
 impl Report {
@@ -53,6 +56,22 @@ impl Report {
             radius,
             input,
         });
+    }
+
+    /// Die letzten 150 ms der letzten Striche, Zeit bis zum gemeldeten Abheben.
+    fn lifts(&self) -> String {
+        let mut text = String::from("Druck beim Abheben (ms vor dem Ende: Druck):");
+        for stroke in self.strokes.iter().rev().take(6).rev() {
+            let end = stroke.last().map_or(0, |(time, _)| *time);
+            text += "\n ";
+            for (time, pressure) in stroke {
+                let before = end.saturating_sub(*time);
+                if before <= 150 {
+                    text += &format!(" {before}:{pressure:.3}");
+                }
+            }
+        }
+        text
     }
 
     fn text(&self) -> String {
@@ -120,17 +139,40 @@ fn build(app: &adw::Application, dev: bool) {
     // Ohne diese Einschränkung meldet die Geste auch Maus und Finger.
     pen.set_stylus_only(!dev);
     let on_pen = {
-        let record = record.clone();
+        let (record, report) = (record.clone(), report.clone());
         move |gesture: &gtk::GestureStylus, x: f64, y: f64| {
             let input = match gesture.device_tool().map(|tool| tool.tool_type()) {
                 Some(gdk::DeviceToolType::Eraser) => Input::Eraser,
                 _ => Input::Pen,
             };
-            record(x, y, input, gesture.axis(gdk::AxisUse::Pressure));
+            let pressure = gesture.axis(gdk::AxisUse::Pressure);
+            if let Some(stroke) = report.borrow_mut().strokes.last_mut() {
+                for point in gesture.backlog().unwrap_or_default() {
+                    let index = gdk::AxisUse::Pressure.into_glib() as usize;
+                    stroke.push((point.time(), point.axes()[index]));
+                }
+                stroke.push((gesture.current_event_time(), pressure.unwrap_or(-1.0)));
+            }
+            record(x, y, input, pressure);
         }
     };
-    pen.connect_down(on_pen.clone());
+    pen.connect_down({
+        let (on_pen, report) = (on_pen.clone(), report.clone());
+        move |gesture, x, y| {
+            report.borrow_mut().strokes.push(Vec::new());
+            on_pen(gesture, x, y);
+        }
+    });
     pen.connect_motion(on_pen);
+    pen.connect_up({
+        let report = report.clone();
+        move |gesture, _, _| {
+            if let Some(stroke) = report.borrow_mut().strokes.last_mut() {
+                let pressure = gesture.axis(gdk::AxisUse::Pressure);
+                stroke.push((gesture.current_event_time(), pressure.unwrap_or(-1.0)));
+            }
+        }
+    });
     area.add_controller(pen);
 
     let finger = gtk::GestureDrag::new();
@@ -158,7 +200,7 @@ fn build(app: &adw::Application, dev: bool) {
         .content(&content)
         .build();
     window.connect_close_request(move |_| {
-        println!("{}", report.borrow().text());
+        println!("{}\n{}", report.borrow().text(), report.borrow().lifts());
         glib::Propagation::Proceed
     });
     window.present();

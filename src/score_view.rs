@@ -9,6 +9,7 @@ use std::time::Instant;
 use gtk::{gdk, glib, glib::translate::IntoGlib, graphene, prelude::*, subclass::prelude::*};
 
 use crate::annotations::{Area, Change, Pixels, Sheet, Tool, resolution};
+use crate::contact::{Contact, Step};
 use crate::library::Library;
 use crate::navigation::{Navigation, Position};
 use crate::page_cache::PageCache;
@@ -256,6 +257,8 @@ pub struct Inner {
     ids: RefCell<Vec<Option<i64>>>,
     /// Setzt die Werkzeugleiste.
     tool: Cell<Option<Tool>>,
+    /// Der Stift, solange er als aufgesetzt gemeldet ist.
+    pen: Cell<Option<(Tool, Contact)>>,
     viewport: Cell<Viewport>,
     listener: RefCell<Option<Listener>>,
     log: Cell<bool>,
@@ -352,10 +355,9 @@ impl ScoreView {
                 } else {
                     view.imp().tool.get()
                 };
-                let pressure = pressure(pen.axis(gdk::AxisUse::Pressure));
-                if let Some(tool) = tool {
-                    view.on_sheet(x, y, |sheet, x, y| sheet.pen_down(tool, x, y, pressure));
-                }
+                let contact = tool.map(|tool| (tool, Contact::default()));
+                view.imp().pen.set(contact);
+                view.pen_point(x, y, pressure(pen.axis(gdk::AxisUse::Pressure)));
             }
         ));
         pen.connect_motion(glib::clone!(
@@ -371,14 +373,9 @@ impl ScoreView {
                             .contains(gdk::AxisFlags::PRESSURE)
                             .then(|| axis(gdk::AxisUse::Pressure)),
                     );
-                    view.on_sheet(
-                        axis(gdk::AxisUse::X),
-                        axis(gdk::AxisUse::Y),
-                        |sheet, x, y| sheet.pen_move(x, y, pressure),
-                    );
+                    view.pen_point(axis(gdk::AxisUse::X), axis(gdk::AxisUse::Y), pressure);
                 }
-                let pressure = pressure(pen.axis(gdk::AxisUse::Pressure));
-                view.on_sheet(x, y, |sheet, x, y| sheet.pen_move(x, y, pressure));
+                view.pen_point(x, y, pressure(pen.axis(gdk::AxisUse::Pressure)));
             }
         ));
         // `cancel` zählt nicht: Das kommt auch, wenn beim Schreiben die Seitentaste
@@ -387,10 +384,27 @@ impl ScoreView {
             #[weak(rename_to = view)]
             self,
             move |pen, _, _| if is_tip(pen) {
+                view.imp().pen.set(None);
                 view.finish_stroke();
             }
         ));
         self.add_controller(pen);
+    }
+
+    fn pen_point(&self, x: f64, y: f64, pressure: f64) {
+        let Some((tool, mut contact)) = self.imp().pen.get() else {
+            return;
+        };
+        let step = contact.step(pressure);
+        self.imp().pen.set(Some((tool, contact)));
+        match step {
+            Step::Begin => {
+                self.on_sheet(x, y, |sheet, x, y| sheet.pen_down(tool, x, y, pressure));
+            }
+            Step::Continue => self.on_sheet(x, y, |sheet, x, y| sheet.pen_move(x, y, pressure)),
+            Step::End => self.finish_stroke(),
+            Step::Skip => {}
+        }
     }
 
     /// Hier werden Anmerkungen gelesen und gespeichert.
@@ -601,6 +615,7 @@ impl ScoreView {
     pub fn close(&self) {
         self.finish_stroke();
         let imp = self.imp();
+        imp.pen.set(None);
         imp.generation.set(imp.generation.get() + 1);
         imp.renderer.replace(None);
         imp.navigation.replace(Navigation::default());
@@ -755,6 +770,8 @@ impl ScoreView {
             imp.shown.take().and_then(|shown| shown.ink)
         } else {
             self.finish_stroke();
+            // Auf der neuen Seite schreibt der Stift erst nach neuem Aufsetzen.
+            imp.pen.set(None);
             self.load_ink(position, &page).unwrap_or_else(|message| {
                 self.emit(Notice::Failed(format!(
                     "Anmerkungen lassen sich nicht laden: {message}"
