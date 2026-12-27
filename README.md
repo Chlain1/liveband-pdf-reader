@@ -56,13 +56,16 @@ Zwischen Songs und Setlists wechselst du oben oder durch Wischen zur Seite.
 | Radierer-Ende des Stifts | radieren |
 
 In der oberen Leiste stehen vier Farben, Textmarker, Radierer, Text und Zeichen,
-Stiftstärke und Rückgängig (10 Schritte, bis zum Umblättern). Anmerkungen
+Auswählen, Stiftstärke und Rückgängig (10 Schritte, bis zum Umblättern). Anmerkungen
 speichert die App von selbst.
 
 - **Text und Zeichen:** Akkord zusammentippen, eigenen Text schreiben oder ein
   Zeichen wählen, zum Beispiel Atemzeichen oder Fermate. Dann mit dem Stift auf
   die Stelle tippen und vor dem Absetzen zurechtschieben. Farbe und Größe kommen
   von der letzten Farbe und der Stiftstärke.
+- **Auswählen** (Schlinge): Zeichen, Text oder Handschrift mit dem Stift
+  einkreisen. Im blauen Rahmen ziehen verschiebt alles darin, der Knopf „Löschen“
+  daneben entfernt es. Was zur Hälfte eingekreist ist, kommt ganz mit.
 - **Zwei Seiten:** Im Querformat stehen zwei Seiten eines Songs nebeneinander.
 - **Halbe Seiten blättern** (Menü mit den drei Punkten): Oben steht schon die
   nächste Seite, unten noch der Rest der aktuellen. Im Querformat wechselt zuerst

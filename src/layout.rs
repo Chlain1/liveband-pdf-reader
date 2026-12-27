@@ -43,6 +43,16 @@ impl Spot {
         (both.left < both.right && both.top < both.bottom).then_some(both)
     }
 
+    /// Ringsum so viel größer.
+    pub fn grown(self, by: f64) -> Self {
+        Self {
+            left: self.left - by,
+            top: self.top - by,
+            right: self.right + by,
+            bottom: self.bottom + by,
+        }
+    }
+
     fn union(self, other: Self) -> Self {
         Self {
             left: self.left.min(other.left),
@@ -236,6 +246,24 @@ pub fn calm_row(ink: &[u32]) -> usize {
         .unwrap_or(middle)
 }
 
+/// Punkte in gleichem Abstand entlang einer Linie, damit sie gepunktet aussieht.
+pub fn dots(line: &[(f64, f64)], gap: f64) -> Vec<(f64, f64)> {
+    let mut dots: Vec<_> = line.first().copied().into_iter().collect();
+    // So weit ist es noch bis zum nächsten Punkt.
+    let mut left = gap;
+    for (from, to) in line.iter().zip(line.iter().skip(1)) {
+        let (x, y) = (to.0 - from.0, to.1 - from.1);
+        let length = x.hypot(y);
+        let mut at = left;
+        while at <= length {
+            dots.push((from.0 + x * at / length, from.1 + y * at / length));
+            at += gap;
+        }
+        left = at - length;
+    }
+    dots
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +408,14 @@ mod tests {
         // Überall gleich viel: die Mitte.
         assert_eq!(calm_row(&[7; 101]), 50);
         assert_eq!(calm_row(&[]), 0);
+    }
+
+    #[test]
+    fn dots_keep_their_distance_around_corners() {
+        assert!(dots(&[], 5.0).is_empty());
+        assert_eq!(dots(&[(1.0, 2.0)], 5.0), [(1.0, 2.0)]);
+        let line = [(0.0, 0.0), (7.0, 0.0), (7.0, 0.0), (7.0, 9.0)];
+        let expected = [(0.0, 0.0), (5.0, 0.0), (7.0, 3.0), (7.0, 8.0)];
+        assert_eq!(dots(&line, 5.0), expected);
     }
 }

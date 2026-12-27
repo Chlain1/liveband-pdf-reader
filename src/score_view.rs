@@ -7,9 +7,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gtk::{gdk, glib, glib::translate::IntoGlib, graphene, prelude::*, subclass::prelude::*};
+use gtk::{gdk, glib, glib::translate::IntoGlib, graphene, gsk, prelude::*, subclass::prelude::*};
 
-use crate::annotations::{Area, Edit, Key, Pixels, Sheet, Sheets, Tool, resolution, written};
+use crate::annotations::{
+    Area, Edit, Key, Pixels, Selection, Sheet, Sheets, Tool, resolution, written,
+};
 use crate::contact::{self, Contact};
 use crate::layout::{self, Placed, Slot, Spot, Unzoomed};
 use crate::library::Library;
@@ -23,8 +25,19 @@ use crate::zoom::{Placement, Zoom};
 /// ändern sich nur wenige davon.
 const CUT: usize = 256;
 
-/// Linie zwischen oberer und unterer Hälfte, auf hellem und dunklem Grund zu sehen.
+/// Linie zwischen oberer und unterer Hälfte und um die Auswahl, auf hellem und
+/// dunklem Grund zu sehen.
 const BORDER: gdk::RGBA = gdk::RGBA::new(0.21, 0.52, 0.89, 1.0);
+/// Fläche der Auswahl.
+const SELECTED: gdk::RGBA = gdk::RGBA::new(0.21, 0.52, 0.89, 0.12);
+/// Abstand des Rahmens vom Ausgewählten in Punkten. Auch kleine Zeichen lassen
+/// sich so mit dem Stift anfassen.
+const FRAME: f64 = 12.0;
+/// Durchmesser und Abstand der Punkte, aus denen die Schlinge besteht.
+const DOT: (f64, f64) = (3.5, 7.0);
+/// Erst ab so vielen Maskenpixeln, auf A4 ein Millimeter, bewegt sich die Auswahl.
+/// Bloßes Antippen verschiebt nichts.
+const NUDGE: f64 = 5.4;
 
 /// Meldungen an das Fenster.
 pub enum Notice {
@@ -33,6 +46,8 @@ pub enum Notice {
     ViewChanged,
     /// Es gibt mehr oder weniger rückgängig zu machen.
     UndoChanged,
+    /// Etwas wurde ausgewählt, bewegt oder losgelassen.
+    SelectionChanged,
     Failed(String),
 }
 
@@ -278,6 +293,29 @@ impl Shown {
         layout::arrange(&pages, self.zoom, viewport)
     }
 
+    fn grid(&self, pane: usize, viewport: Viewport) -> Option<Grid> {
+        let (_, placed) = self.arrange(viewport);
+        let (pane, placed) = (self.panes.get(pane)?, placed.get(pane)?);
+        Some(Grid {
+            left: placed.place.left,
+            top: placed.place.top,
+            step: pane.page.step() / placed.place.fit,
+            seen: placed.seen,
+        })
+    }
+
+    /// Ändert die Anmerkungen einer sichtbaren Seite.
+    fn change(
+        &mut self,
+        pane: usize,
+        change: impl FnOnce(&mut Sheet) -> Option<Area>,
+    ) -> Option<()> {
+        let page = self.panes.get(pane)?.slot.position.page;
+        let area = change(self.sheets.get_mut(page)?)?;
+        self.forget(page, area);
+        Some(())
+    }
+
     /// Bestellungen für scharfe Ausschnitte, je Seite eine, wenn sie nötig ist.
     fn wanted_details(&self, viewport: Viewport, dark: bool) -> Vec<Option<PageKey>> {
         if self.grabbed.is_some() || !self.zoom.is_active() {
@@ -332,6 +370,64 @@ impl Shown {
     }
 }
 
+/// Rechnet zwischen der Anzeigefläche und der Maske einer Seite um.
+struct Grid {
+    left: f64,
+    top: f64,
+    /// Maskenpixel je Gerätepixel.
+    step: f64,
+    /// Der sichtbare Teil der Seite in Gerätepixeln.
+    seen: Option<Spot>,
+}
+
+impl Grid {
+    fn to_mask(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        ((x - self.left) * self.step, (y - self.top) * self.step)
+    }
+
+    fn to_device(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        (self.left + x / self.step, self.top + y / self.step)
+    }
+
+    /// Eine verschobene Fläche der Maske auf der Anzeigefläche.
+    fn spot(&self, area: Area, by: (i64, i64)) -> Spot {
+        let corner =
+            |x: usize, y: usize| self.to_device((x as f64 + by.0 as f64, y as f64 + by.1 as f64));
+        let (left, top) = corner(area.left, area.top);
+        let (right, bottom) = corner(area.right, area.bottom);
+        Spot {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+}
+
+/// Was der Stift mit dem Lasso gerade macht. Alle Stellen sind Maskenpixel der
+/// Seite, die an Platz `pane` zu sehen ist.
+#[derive(Default)]
+enum Lasso {
+    #[default]
+    Idle,
+    /// Er zieht die Schlinge.
+    Drawing { pane: usize, line: Vec<(f64, f64)> },
+    /// Etwas ist ausgewählt.
+    Holding {
+        pane: usize,
+        selection: Selection,
+        drag: Option<Drag>,
+    },
+}
+
+/// Die Auswahl hängt am Stift. Auf der Seite fehlt sie solange, sonst müssten bei
+/// jeder Bewegung Kacheln umgerechnet werden.
+struct Drag {
+    picture: gdk::Texture,
+    from: (f64, f64),
+    by: (i64, i64),
+}
+
 type Listener = Box<dyn Fn(Notice)>;
 type Tiles = Vec<(Key, Vec<u8>)>;
 
@@ -356,6 +452,7 @@ pub struct Inner {
     tool: Cell<Option<Tool>>,
     /// Was `Tool::Stamp` aufstempelt, in der passenden Größe.
     print: RefCell<Option<Print>>,
+    lasso: RefCell<Lasso>,
     /// Der Stift, solange er als aufgesetzt gemeldet ist.
     pen: Cell<Option<(Tool, Contact)>>,
     /// Der Stift zeichnet nicht.
@@ -404,21 +501,13 @@ impl WidgetImpl for Inner {
         };
         // In Gerätepixeln rechnen, damit die Seite 1:1 und scharf erscheint.
         let device_scale = self.obj().device_scale();
-        let logical = |value: f64| (value / device_scale) as f32;
         if shown.panes.iter().any(|pane| pane.page.image.dark) {
             // Sonst leuchten die Ränder neben der Seite heller als sie selbst.
             let (width, height) = (self.obj().width(), self.obj().height());
             let all = graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
             snapshot.append_color(&gdk::RGBA::BLACK, &all);
         }
-        let rect = |spot: Spot| {
-            graphene::Rect::new(
-                logical(spot.left),
-                logical(spot.top),
-                logical(spot.right - spot.left),
-                logical(spot.bottom - spot.top),
-            )
-        };
+        let rect = |spot: Spot| on_screen(spot, device_scale);
         // Nicht `append_scaled_texture`: Das rechnet bei 125 % und 150 % erst auf
         // logische Pixel herunter, und Notenlinien werden ungleichmäßig.
         shown.draw(self.viewport.get(), |part| match part {
@@ -427,6 +516,57 @@ impl WidgetImpl for Inner {
             Draw::Piece(texture, spot) => snapshot.append_texture(texture, &rect(spot)),
             Draw::Line(spot) => snapshot.append_color(&BORDER, &rect(spot)),
         });
+        self.snapshot_lasso(snapshot, shown, device_scale);
+    }
+}
+
+impl Inner {
+    fn snapshot_lasso(&self, snapshot: &gtk::Snapshot, shown: &Shown, scale: f64) {
+        let lasso = self.lasso.borrow();
+        let (Lasso::Drawing { pane, .. } | Lasso::Holding { pane, .. }) = &*lasso else {
+            return;
+        };
+        let Some(grid) = shown.grid(*pane, self.viewport.get()) else {
+            return;
+        };
+        let Some(seen) = grid.seen else {
+            return;
+        };
+        snapshot.push_clip(&on_screen(seen, scale));
+        match &*lasso {
+            Lasso::Idle => {}
+            Lasso::Drawing { line, .. } => {
+                let line: Vec<_> = line.iter().map(|at| grid.to_device(*at)).collect();
+                for (x, y) in layout::dots(&line, DOT.1 * scale) {
+                    let reach = DOT.0 / 2.0 * scale;
+                    let dot = Spot {
+                        left: x - reach,
+                        top: y - reach,
+                        right: x + reach,
+                        bottom: y + reach,
+                    };
+                    // Ein Rand, der alles ausfüllt: Das zeichnet die Grafikkarte
+                    // ohne Umweg, auch bei hunderten Punkten.
+                    let round = DOT.0 as f32 / 2.0;
+                    let dot = gsk::RoundedRect::from_rect(on_screen(dot, scale), round);
+                    snapshot.append_border(&dot, &[round; 4], &[BORDER; 4]);
+                }
+            }
+            Lasso::Holding {
+                selection, drag, ..
+            } => {
+                let by = drag.as_ref().map_or((0, 0), |drag| drag.by);
+                let spot = grid.spot(selection.area(), by);
+                let frame = on_screen(spot.grown(FRAME * scale), scale);
+                snapshot.append_color(&SELECTED, &frame);
+                if let Some(drag) = drag {
+                    snapshot.append_texture(&drag.picture, &on_screen(spot, scale));
+                }
+                let frame = gsk::RoundedRect::from_rect(frame, 0.0);
+                snapshot.append_border(&frame, &[2.0; 4], &[BORDER; 4]);
+            }
+        }
+        snapshot.pop();
     }
 }
 
@@ -515,6 +655,8 @@ impl ScoreView {
         let step = contact.step(pressure);
         self.imp().pen.set(Some((tool, contact)));
         match step {
+            contact::Step::Begin if tool == Tool::Lasso => self.begin_lasso(x, y),
+            contact::Step::Continue if tool == Tool::Lasso => self.move_lasso(x, y),
             contact::Step::Begin => self.begin_stroke(tool, x, y, pressure),
             contact::Step::Continue => {
                 if self.is_under_pen(x, y) {
@@ -533,7 +675,7 @@ impl ScoreView {
             }
             contact::Step::End => {
                 self.finish_stroke();
-                if let Tool::Stamp(..) = tool {
+                if let Tool::Stamp(..) | Tool::Lasso = tool {
                     // Je Aufsetzen nur einmal, auch wenn der Druck schwankt.
                     self.imp().pen.set(None);
                 }
@@ -542,7 +684,187 @@ impl ScoreView {
         }
     }
 
+    /// Fasst die Auswahl an oder beginnt eine neue Schlinge.
+    fn begin_lasso(&self, x: f64, y: f64) {
+        let imp = self.imp();
+        let (scale, viewport) = (self.device_scale(), imp.viewport.get());
+        let at = (x * scale, y * scale);
+        {
+            let (mut shown, mut lasso) = (imp.shown.borrow_mut(), imp.lasso.borrow_mut());
+            let Some(shown) = shown.as_mut() else {
+                return;
+            };
+            if let Lasso::Holding {
+                pane,
+                selection,
+                drag,
+            } = &mut *lasso
+                && let Some(grid) = shown.grid(*pane, viewport)
+                && grid.seen.is_some_and(|seen| seen.has(at.0, at.1))
+                && grid
+                    .spot(selection.area(), (0, 0))
+                    .grown(FRAME * scale)
+                    .has(at.0, at.1)
+            {
+                let area = selection.area();
+                let width = area.right - area.left;
+                let picture = selection.picture(imp.dark.get());
+                *drag = Some(Drag {
+                    picture: gdk::MemoryTexture::new(
+                        width as i32,
+                        (area.bottom - area.top) as i32,
+                        gdk::MemoryFormat::R8g8b8a8Premultiplied,
+                        &glib::Bytes::from_owned(picture),
+                        width * 4,
+                    )
+                    .upcast(),
+                    from: grid.to_mask(at),
+                    by: (0, 0),
+                });
+                shown.change(*pane, |sheet| sheet.lift(selection));
+            } else {
+                *lasso = self
+                    .pane_at(shown, x, y)
+                    .and_then(|pane| {
+                        let page = shown.panes[pane].slot.position.page;
+                        shown.sheets.get(page)?;
+                        let line = vec![shown.grid(pane, viewport)?.to_mask(at)];
+                        Some(Lasso::Drawing { pane, line })
+                    })
+                    .unwrap_or_default();
+            }
+        }
+        self.queue_draw();
+        self.emit(Notice::SelectionChanged);
+    }
+
+    fn move_lasso(&self, x: f64, y: f64) {
+        let imp = self.imp();
+        let scale = self.device_scale();
+        let (shown, mut lasso) = (imp.shown.borrow(), imp.lasso.borrow_mut());
+        let (Lasso::Drawing { pane, .. } | Lasso::Holding { pane, .. }) = &*lasso else {
+            return;
+        };
+        let pane = *pane;
+        let Some(shown) = shown.as_ref() else {
+            return;
+        };
+        let Some(grid) = shown.grid(pane, imp.viewport.get()) else {
+            return;
+        };
+        let (x, y) = grid.to_mask((x * scale, y * scale));
+        match &mut *lasso {
+            Lasso::Drawing { line, .. } => {
+                let is_near = |last: &(f64, f64)| (x - last.0).hypot(y - last.1) < 1.0;
+                if !line.last().is_some_and(is_near) {
+                    line.push((x, y));
+                }
+            }
+            Lasso::Holding {
+                selection,
+                drag: Some(drag),
+                ..
+            } => {
+                let by = (x - drag.from.0, y - drag.from.1);
+                let page = shown.panes[pane].slot.position.page;
+                if (drag.by != (0, 0) || by.0.hypot(by.1) > NUDGE)
+                    && let Some(sheet) = shown.sheets.get(page)
+                {
+                    drag.by = sheet.reach(selection, by);
+                }
+            }
+            _ => return,
+        }
+        self.queue_draw();
+    }
+
+    /// Schließt die Schlinge oder legt die Auswahl ab.
+    fn finish_lasso(&self) {
+        let imp = self.imp();
+        {
+            let (mut shown, mut lasso) = (imp.shown.borrow_mut(), imp.lasso.borrow_mut());
+            let Some(shown) = shown.as_mut() else {
+                return;
+            };
+            match &mut *lasso {
+                Lasso::Drawing { pane, line } => {
+                    let start = Instant::now();
+                    let page = shown.panes.get(*pane).map(|pane| pane.slot.position.page);
+                    let sheet = page.and_then(|page| shown.sheets.get(page));
+                    let selection = sheet.and_then(|sheet| sheet.select(line));
+                    *lasso = selection.map_or(Lasso::Idle, |selection| Lasso::Holding {
+                        pane: *pane,
+                        selection,
+                        drag: None,
+                    });
+                    if imp.log.get() {
+                        eprintln!(
+                            "Auswahl in {:.1} ms gefunden",
+                            start.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                }
+                Lasso::Holding {
+                    pane,
+                    selection,
+                    drag,
+                } if drag.is_some() => {
+                    let by = drag.take().map_or((0, 0), |drag| drag.by);
+                    shown.change(*pane, |sheet| sheet.place(selection, by));
+                }
+                _ => return,
+            }
+        }
+        self.queue_draw();
+        self.emit(Notice::SelectionChanged);
+    }
+
+    /// Lässt die Auswahl los, wo sie gerade ist.
+    fn deselect(&self) {
+        self.finish_stroke();
+        if !matches!(self.imp().lasso.take(), Lasso::Idle) {
+            self.queue_draw();
+            self.emit(Notice::SelectionChanged);
+        }
+    }
+
+    /// Entfernt das Ausgewählte von der Seite.
+    pub fn delete_selected(&self) {
+        self.finish_stroke();
+        if let Lasso::Holding {
+            pane, selection, ..
+        } = self.imp().lasso.take()
+            && let Some(shown) = self.imp().shown.borrow_mut().as_mut()
+        {
+            shown.change(pane, |sheet| sheet.lift(&selection));
+        }
+        self.finish_stroke();
+        self.queue_draw();
+        self.emit(Notice::SelectionChanged);
+    }
+
+    /// Rahmen um die Auswahl in Punkten, solange sie ruhig daliegt und zu sehen ist.
+    pub fn selected(&self) -> Option<graphene::Rect> {
+        let imp = self.imp();
+        let (shown, lasso) = (imp.shown.borrow(), imp.lasso.borrow());
+        let shown = shown.as_ref().filter(|shown| shown.grabbed.is_none())?;
+        let Lasso::Holding {
+            pane,
+            selection,
+            drag: None,
+        } = &*lasso
+        else {
+            return None;
+        };
+        let scale = self.device_scale();
+        let grid = shown.grid(*pane, imp.viewport.get())?;
+        let frame = grid.spot(selection.area(), (0, 0)).grown(FRAME * scale);
+        Some(on_screen(frame.intersection(grid.seen?)?, scale))
+    }
+
     fn begin_stroke(&self, tool: Tool, x: f64, y: f64, pressure: f64) {
+        // Mit dem Radierer-Ende geht es auch bei gewähltem Lasso weiter.
+        self.deselect();
         if let Some(shown) = self.imp().shown.borrow_mut().as_mut() {
             shown.writing = self.pane_at(shown, x, y);
         }
@@ -582,6 +904,7 @@ impl ScoreView {
     }
 
     pub fn set_tool(&self, tool: Tool) {
+        self.deselect();
         self.imp().tool.set(Some(tool));
     }
 
@@ -601,7 +924,7 @@ impl ScoreView {
 
     /// Gesperrt zeichnet und radiert der Stift nicht.
     pub fn set_locked(&self, locked: bool) {
-        self.finish_stroke();
+        self.deselect();
         self.imp().pen.set(None);
         self.imp().locked.set(locked);
     }
@@ -624,7 +947,8 @@ impl ScoreView {
     }
 
     pub fn undo(&self) {
-        self.finish_stroke();
+        // Danach steht vielleicht etwas anderes im Rahmen.
+        self.deselect();
         match self.change_sheets(Sheets::undo) {
             Some(Ok(edit)) => self.save(&edit),
             Some(Err(message)) => self.emit(Notice::Failed(message)),
@@ -640,23 +964,14 @@ impl ScoreView {
         let Some(shown) = shown.as_mut() else {
             return;
         };
-        let (_, placed) = shown.arrange(viewport);
-        let Some((pane, placed)) = shown
-            .writing
-            .and_then(|index| Some((shown.panes.get(index)?, placed.get(index)?)))
-        else {
+        let Some(pane) = shown.writing else {
             return;
         };
-        let place = placed.place;
-        let step = pane.page.step() / place.fit;
-        let page = pane.slot.position.page;
-        let Some(sheet) = shown.sheets.get_mut(page) else {
+        let Some(grid) = shown.grid(pane, viewport) else {
             return;
         };
-        let x = (x * device_scale - place.left) * step;
-        let y = (y * device_scale - place.top) * step;
-        if let Some(area) = change(sheet, x, y) {
-            shown.forget(page, area);
+        let (x, y) = grid.to_mask((x * device_scale, y * device_scale));
+        if shown.change(pane, |sheet| change(sheet, x, y)).is_some() {
             self.queue_draw();
         }
     }
@@ -672,6 +987,7 @@ impl ScoreView {
         if let Some(shown) = self.imp().shown.borrow_mut().as_mut() {
             shown.grabbed = Some(shown.arrange(viewport).0);
         }
+        self.emit(Notice::SelectionChanged);
     }
 
     /// Verschiebt eine vergrößerte Seite seit dem Anfassen um so viel.
@@ -725,10 +1041,12 @@ impl ScoreView {
         }
         self.queue_draw();
         self.refresh();
+        self.emit(Notice::SelectionChanged);
     }
 
     /// Beendet den laufenden Strich und speichert ihn.
     fn finish_stroke(&self) {
+        self.finish_lasso();
         if let Some(Ok(edit)) = self.change_sheets(|sheets| sheets.pen_up().map(Ok)) {
             self.save(&edit);
         }
@@ -875,7 +1193,7 @@ impl ScoreView {
 
     /// Schließt alles und gibt die Seiten frei.
     pub fn close(&self) {
-        self.finish_stroke();
+        self.deselect();
         let imp = self.imp();
         imp.pen.set(None);
         imp.generation.set(imp.generation.get() + 1);
@@ -1110,7 +1428,7 @@ impl ScoreView {
                 return;
             }
         } else {
-            self.finish_stroke();
+            self.deselect();
             // Auf neuen Seiten schreibt der Stift erst nach neuem Aufsetzen.
             imp.pen.set(None);
         }
@@ -1207,6 +1525,14 @@ impl ScoreView {
                     pane.detail = None;
                 }
             }
+            if !matches!(*self.imp().lasso.borrow(), Lasso::Idle) {
+                // Nicht mitten in der Größenänderung, das Fenster hängt daran.
+                glib::idle_add_local_once(glib::clone!(
+                    #[weak(rename_to = view)]
+                    self,
+                    move || view.deselect()
+                ));
+            }
             let pairs = layout::has_pairs(viewport);
             if self.imp().navigation.borrow_mut().set_pairs(pairs) {
                 // Nicht mitten in der Größenänderung, die Leisten hängen daran.
@@ -1225,6 +1551,17 @@ impl ScoreView {
             listener(notice);
         }
     }
+}
+
+/// Von Gerätepixeln in Punkte. `scale` sind Gerätepixel je Punkt.
+fn on_screen(spot: Spot, scale: f64) -> graphene::Rect {
+    let logical = |value: f64| (value / scale) as f32;
+    graphene::Rect::new(
+        logical(spot.left),
+        logical(spot.top),
+        logical(spot.right - spot.left),
+        logical(spot.bottom - spot.top),
+    )
 }
 
 fn texture(pixels: &glib::Bytes, width: usize, height: usize, stride: usize) -> gdk::Texture {

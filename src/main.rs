@@ -2,6 +2,7 @@ mod annotations;
 mod backup;
 mod contact;
 mod dark;
+mod lasso;
 mod layout;
 mod library;
 mod library_view;

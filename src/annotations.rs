@@ -11,6 +11,7 @@ use std::ops::Range;
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 
 use crate::dark;
+use crate::lasso::Loop;
 use crate::stamps::Print;
 
 /// Kantenlänge einer Kachel.
@@ -79,6 +80,8 @@ pub enum Tool {
     Eraser,
     /// Text oder ein fertiges Zeichen.
     Stamp(Layer, Width),
+    /// Wählt aus, was schon auf der Seite steht.
+    Lasso,
 }
 
 impl Width {
@@ -102,7 +105,7 @@ impl Tool {
             Self::Pen(_, Width::Bold) => 1.8 + 4.2 * pressure,
             Self::Marker => 13.0,
             Self::Eraser => 16.0,
-            Self::Stamp(..) => 0.0,
+            Self::Stamp(..) | Self::Lasso => 0.0,
         }
     }
 
@@ -111,7 +114,7 @@ impl Tool {
         match self {
             Self::Pen(layer, _) | Self::Stamp(layer, _) => Some(layer),
             Self::Marker => Some(Layer::Marker),
-            Self::Eraser => None,
+            Self::Eraser | Self::Lasso => None,
         }
     }
 }
@@ -150,7 +153,7 @@ impl Area {
         }
     }
 
-    fn intersection(self, other: Self) -> Option<Self> {
+    pub fn intersection(self, other: Self) -> Option<Self> {
         let both = Self {
             left: self.left.max(other.left),
             top: self.top.max(other.top),
@@ -200,7 +203,7 @@ impl Dot {
     }
 }
 
-/// Der laufende Strich oder Stempel. Er lebt nur, bis der Stift abhebt.
+/// Der laufende Strich, Stempel oder Umzug. Er lebt nur, bis der Stift abhebt.
 struct Stroke {
     tool: Tool,
     /// Letzter gemeldeter Punkt.
@@ -209,6 +212,75 @@ struct Stroke {
     drawn: Dot,
     /// Kacheln, die der Strich verändert hat, im Zustand davor.
     before: BTreeMap<Key, Option<Vec<u8>>>,
+}
+
+impl Stroke {
+    fn new(tool: Tool, dot: Dot) -> Self {
+        Self {
+            tool,
+            last: dot,
+            drawn: dot,
+            before: BTreeMap::new(),
+        }
+    }
+}
+
+/// Ausgewählte Tinte einer Farbe.
+struct Part {
+    layer: Layer,
+    /// Wo sie gerade liegt.
+    area: Area,
+    /// Nur das Ausgewählte, ein Byte Deckung je Pixel von `area`.
+    ink: Vec<u8>,
+    /// Was beim Ablegen schon darunter lag. Beim nächsten Umzug bleibt es dort.
+    under: Vec<u8>,
+}
+
+/// Was das Lasso auf einer Seite gefunden hat.
+pub struct Selection {
+    parts: Vec<Part>,
+}
+
+impl Selection {
+    /// Rechteck um alles Ausgewählte.
+    pub fn area(&self) -> Area {
+        let areas = self.parts.iter().map(|part| part.area);
+        areas
+            .reduce(Area::union)
+            .expect("Leeres wird nicht ausgewählt")
+    }
+
+    /// Das Ausgewählte zum Zeigen beim Verschieben, so groß wie `area`: Rot, Grün,
+    /// Blau und Deckung, die Farben schon mit ihr malgenommen.
+    pub fn picture(&self, dark: bool) -> Vec<u8> {
+        let whole = self.area();
+        let width = whole.right - whole.left;
+        let mut picture = vec![0; width * (whole.bottom - whole.top) * 4];
+        for part in &self.parts {
+            let (color, share) = match part.layer {
+                // Durch den Marker bleiben die Noten sichtbar.
+                Layer::Marker => (part.layer.color(), 110),
+                layer if dark => (layer.color_on_dark(), 255),
+                layer => (layer.color(), 255),
+            };
+            let (left, top) = (part.area.left - whole.left, part.area.top - whole.top);
+            let rows = part.ink.chunks_exact(part.area.right - part.area.left);
+            for (y, row) in rows.enumerate() {
+                let line = &mut picture[((top + y) * width + left) * 4..];
+                let (line, _) = line.as_chunks_mut::<4>();
+                for (pixel, ink) in line.iter_mut().zip(row) {
+                    let alpha = (i32::from(*ink) * 2 - 128).clamp(0, 255) as u32 * share / 255;
+                    for (channel, color) in
+                        pixel.iter_mut().zip([color[0], color[1], color[2], 255])
+                    {
+                        let mixed = u32::from(*channel) * (255 - alpha) + u32::from(color) * alpha;
+                        *channel = (mixed / 255) as u8;
+                    }
+                }
+            }
+        }
+        picture
+    }
 }
 
 /// Alle Anmerkungen einer Seite.
@@ -291,12 +363,7 @@ impl Sheet {
             y: y as f32,
             radius: tool.radius(pressure),
         };
-        let mut stroke = Stroke {
-            tool,
-            last: dot,
-            drawn: dot,
-            before: BTreeMap::new(),
-        };
+        let mut stroke = Stroke::new(tool, dot);
         let changed = self.line(&mut stroke, dot);
         self.stroke = Some(stroke);
         changed
@@ -333,7 +400,7 @@ impl Sheet {
         };
         let last = stroke.last;
         let area = match stroke.tool {
-            Tool::Stamp(..) => None,
+            Tool::Stamp(..) | Tool::Lasso => None,
             _ => self.line(&mut stroke, last),
         };
         let mut changes = Vec::new();
@@ -363,12 +430,7 @@ impl Sheet {
             y: y as f32,
             radius: 0.0,
         };
-        let mut stroke = Stroke {
-            tool: Tool::Stamp(layer, Width::Medium),
-            last: dot,
-            drawn: dot,
-            before: BTreeMap::new(),
-        };
+        let mut stroke = Stroke::new(Tool::Stamp(layer, Width::Medium), dot);
         // Links oben, kann auch außerhalb der Seite liegen.
         let corner = |center: f64, length: usize| (center - length as f64 / 2.0).round() as i64;
         let (left, top) = (corner(x, print.width), corner(y, print.height()));
@@ -384,6 +446,121 @@ impl Sheet {
             right: columns.end,
             bottom: rows.end,
         };
+        self.alter(&mut stroke, layer, area, |pixel, x, y| {
+            let (x, y) = (x as i64 - left, y as i64 - top);
+            *pixel = (*pixel).max(print.mask[y as usize * print.width + x as usize]);
+        });
+        self.stroke = Some(stroke);
+        let stamped = (area.left < area.right && area.top < area.bottom).then_some(area);
+        join(earlier, stamped)
+    }
+
+    /// Wählt aus, was in der Schlinge liegt. `None`, wenn dort nichts ist.
+    pub fn select(&self, line: &[(f64, f64)]) -> Option<Selection> {
+        let lasso = Loop::new(line, self.area)?;
+        let find = |pick: fn(&Loop, &[u8], usize) -> Vec<usize>| {
+            let part = |layer| {
+                let ink = self.patch(layer, self.area)?;
+                self.part(layer, &ink, &pick(&lasso, &ink, self.area.right))
+            };
+            let parts: Vec<_> = Layer::ALL.into_iter().filter_map(part).collect();
+            (!parts.is_empty()).then_some(Selection { parts })
+        };
+        // Hängt alles mit Größerem zusammen, dann eben nur das Stück in der Schlinge.
+        find(Loop::whole).or_else(|| find(Loop::part))
+    }
+
+    /// Schneidet diese Stellen aus der Maske der ganzen Seite aus.
+    fn part(&self, layer: Layer, ink: &[u8], picked: &[usize]) -> Option<Part> {
+        let width = self.area.right;
+        let places = picked.iter().map(|at| (at % width, at / width));
+        let area = places
+            .clone()
+            .map(|(x, y)| Area {
+                left: x,
+                top: y,
+                right: x + 1,
+                bottom: y + 1,
+            })
+            .reduce(Area::union)?;
+        let length = area.right - area.left;
+        let mut cut = vec![0; length * (area.bottom - area.top)];
+        for ((x, y), at) in places.zip(picked) {
+            cut[(y - area.top) * length + x - area.left] = ink[*at];
+        }
+        Some(Part {
+            layer,
+            area,
+            under: vec![0; cut.len()],
+            ink: cut,
+        })
+    }
+
+    /// Nimmt das Ausgewählte von der Seite. Danach kommt `place` oder `pen_up`.
+    pub fn lift(&mut self, selection: &Selection) -> Option<Area> {
+        let dot = Dot {
+            x: 0.0,
+            y: 0.0,
+            radius: 0.0,
+        };
+        let mut stroke = Stroke::new(Tool::Lasso, dot);
+        for part in &selection.parts {
+            let (area, width) = (part.area, part.area.right - part.area.left);
+            self.alter(&mut stroke, part.layer, area, |pixel, x, y| {
+                let at = (y - area.top) * width + x - area.left;
+                if part.ink[at] > 0 {
+                    *pixel = part.under[at];
+                }
+            });
+        }
+        self.stroke = Some(stroke);
+        Some(selection.area())
+    }
+
+    /// Wie weit sich das Ausgewählte verschieben lässt, ohne die Seite zu verlassen.
+    pub fn reach(&self, selection: &Selection, (x, y): (f64, f64)) -> (i64, i64) {
+        let area = selection.area();
+        let along = |by: f64, start: usize, end: usize, page: usize| {
+            (by.round() as i64).clamp(-(start as i64), page as i64 - end as i64)
+        };
+        (
+            along(x, area.left, area.right, self.area.right),
+            along(y, area.top, area.bottom, self.area.bottom),
+        )
+    }
+
+    /// Legt das Angehobene um so viel verschoben wieder hin. `by` kommt aus `reach`.
+    pub fn place(&mut self, selection: &mut Selection, by: (i64, i64)) -> Option<Area> {
+        let mut stroke = self.stroke.take()?;
+        for part in &mut selection.parts {
+            let moved = |at: usize, by: i64| (at as i64 + by) as usize;
+            let area = Area {
+                left: moved(part.area.left, by.0),
+                top: moved(part.area.top, by.1),
+                right: moved(part.area.right, by.0),
+                bottom: moved(part.area.bottom, by.1),
+            };
+            part.area = area;
+            let width = area.right - area.left;
+            let (ink, under) = (&part.ink, &mut part.under);
+            self.alter(&mut stroke, part.layer, area, |pixel, x, y| {
+                let at = (y - area.top) * width + x - area.left;
+                under[at] = *pixel;
+                *pixel = (*pixel).max(ink[at]);
+            });
+        }
+        self.stroke = Some(stroke);
+        Some(selection.area())
+    }
+
+    /// Ändert jedes Pixel einer Fläche, die ganz auf der Seite liegt.
+    fn alter(
+        &mut self,
+        stroke: &mut Stroke,
+        layer: Layer,
+        area: Area,
+        mut change: impl FnMut(&mut u8, usize, usize),
+    ) {
         for y in area.top / TILE..area.bottom.div_ceil(TILE) {
             for x in area.left / TILE..area.right.div_ceil(TILE) {
                 let whole = Area::tile(x, y);
@@ -392,23 +569,22 @@ impl Sheet {
                 };
                 let key = Key { layer, x, y };
                 let tile = self.tiles.get(&key);
-                stroke.before.insert(key, tile.map(|tile| pack(tile)));
+                stroke
+                    .before
+                    .entry(key)
+                    .or_insert_with(|| tile.map(|tile| pack(tile)));
                 let tile = self
                     .tiles
                     .entry(key)
                     .or_insert_with(|| vec![0; TILE * TILE].into());
                 for y in part.top..part.bottom {
-                    let from = (y as i64 - top) as usize * print.width;
                     for x in part.left..part.right {
                         let pixel = &mut tile[(y - whole.top) * TILE + x - whole.left];
-                        *pixel = (*pixel).max(print.mask[from + (x as i64 - left) as usize]);
+                        change(pixel, x, y);
                     }
                 }
             }
         }
-        self.stroke = Some(stroke);
-        let stamped = (area.left < area.right && area.top < area.bottom).then_some(area);
-        join(earlier, stamped)
     }
 
     /// Verwirft, was seit dem Aufsetzen des Stifts entstanden ist.
@@ -1036,6 +1212,119 @@ mod tests {
         assert_eq!(pixel(&sheet, Layer::Red, 20, 10), 0);
         sheet.stamp(Layer::Red, &print, 1131.0, 1600.0);
         assert_eq!(sheet.pen_up().1.len(), 1);
+    }
+
+    /// Schlinge um ein Rechteck.
+    fn around(left: f64, top: f64, right: f64, bottom: f64) -> [(f64, f64); 4] {
+        [(left, top), (right, top), (right, bottom), (left, bottom)]
+    }
+
+    fn move_by(sheets: &mut Sheets, selection: &mut Selection, by: (f64, f64)) -> Edit {
+        let sheet = sheets.get_mut(0).unwrap();
+        let by = sheet.reach(selection, by);
+        sheet.lift(selection);
+        sheet.place(selection, by);
+        sheets.pen_up().unwrap()
+    }
+
+    #[test]
+    fn selected_ink_moves_in_one_step() {
+        let mut sheets = Sheets::default();
+        sheets.insert(0, sheet());
+        let sheet = sheets.get_mut(0).unwrap();
+        // Ein Zeichen über einer Kachelgrenze, daneben eine lange Linie und Marker.
+        sheet.stamp(Layer::Red, &block(20, 10), 256.0, 100.0);
+        sheets.pen_up();
+        let sheet = sheets.get_mut(0).unwrap();
+        draw(sheet, RED, &[(100.0, 130.0), (700.0, 130.0)]);
+        draw(sheet, Tool::Marker, &[(100.0, 100.0), (700.0, 100.0)]);
+        let before = sheet.tiles.clone();
+
+        let mut selection = sheet.select(&around(240.0, 90.0, 280.0, 135.0)).unwrap();
+        let area = selection.area();
+        assert_eq!((area.left, area.right), (246, 266));
+        assert_eq!((area.top, area.bottom), (95, 105));
+        let edit = move_by(&mut sheets, &mut selection, (300.0, 200.0));
+        // Beide alten und die neue Kachel, sonst nichts.
+        assert_eq!(edit.changes.len(), 3);
+        let sheet = sheets.get(0).unwrap();
+        assert_eq!(pixel(sheet, Layer::Red, 256, 100), 0);
+        assert_eq!(pixel(sheet, Layer::Red, 556, 300), 255);
+        assert_eq!(pixel(sheet, Layer::Red, 256, 130), 255);
+        assert_eq!(pixel(sheet, Layer::Marker, 256, 100), 255);
+
+        assert!(sheets.undo().unwrap().is_ok());
+        assert_eq!(sheets.get(0).unwrap().tiles, before);
+    }
+
+    #[test]
+    fn moving_on_leaves_what_was_underneath() {
+        let mut sheets = Sheets::default();
+        sheets.insert(0, sheet());
+        let sheet = sheets.get_mut(0).unwrap();
+        draw(sheet, RED, &[(300.0, 100.0), (500.0, 100.0)]);
+        let line = sheet.tiles.clone();
+        sheet.stamp(Layer::Red, &block(30, 30), 100.0, 100.0);
+        sheets.pen_up();
+        let lasso = around(80.0, 80.0, 120.0, 120.0);
+        let mut selection = sheets.get(0).unwrap().select(&lasso).unwrap();
+        // Auf die Linie, weiter ins Freie und wieder weg.
+        move_by(&mut sheets, &mut selection, (300.0, 0.0));
+        assert_eq!(pixel(sheets.get(0).unwrap(), Layer::Red, 400, 90), 255);
+        move_by(&mut sheets, &mut selection, (0.0, 300.0));
+        assert_eq!(pixel(sheets.get(0).unwrap(), Layer::Red, 400, 90), 0);
+        sheets.get_mut(0).unwrap().lift(&selection);
+        assert!(!sheets.pen_up().unwrap().changes.is_empty());
+        assert_eq!(sheets.get(0).unwrap().tiles, line);
+        // Am selben Fleck abgelegt ist nichts passiert.
+        let lasso = around(290.0, 90.0, 510.0, 110.0);
+        let mut selection = sheets.get(0).unwrap().select(&lasso).unwrap();
+        assert!(
+            move_by(&mut sheets, &mut selection, (0.2, 0.0))
+                .changes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn selection_stays_on_the_page() {
+        let mut sheets = Sheets::default();
+        sheets.insert(0, sheet());
+        let sheet = sheets.get_mut(0).unwrap();
+        sheet.stamp(Layer::Blue, &block(30, 20), 100.0, 100.0);
+        sheets.pen_up();
+        let lasso = around(50.0, 50.0, 150.0, 150.0);
+        let mut selection = sheets.get(0).unwrap().select(&lasso).unwrap();
+        move_by(&mut sheets, &mut selection, (9999.0, -9999.0));
+        let area = selection.area();
+        assert_eq!((area.left, area.right), (1101, 1131));
+        assert_eq!((area.top, area.bottom), (0, 20));
+        assert_eq!(pixel(sheets.get(0).unwrap(), Layer::Blue, 1130, 0), 255);
+        assert!(sheets.get(0).unwrap().select(&lasso).is_none());
+    }
+
+    #[test]
+    fn part_of_a_longer_line_can_be_cut_out() {
+        let mut sheet = sheet();
+        draw(&mut sheet, RED, &[(100.0, 100.0), (700.0, 100.0)]);
+        let selection = sheet.select(&around(300.0, 80.0, 400.0, 120.0)).unwrap();
+        sheet.lift(&selection);
+        assert_eq!(sheet.pen_up().1.len(), 1);
+        assert_eq!(pixel(&sheet, Layer::Red, 299, 100), 255);
+        assert_eq!(pixel(&sheet, Layer::Red, 350, 100), 0);
+        assert_eq!(pixel(&sheet, Layer::Red, 400, 100), 255);
+    }
+
+    #[test]
+    fn picture_shows_the_selected_colors() {
+        let mut sheet = sheet();
+        sheet.stamp(Layer::Blue, &block(4, 4), 50.0, 50.0);
+        sheet.pen_up();
+        let selection = sheet.select(&around(30.0, 30.0, 70.0, 70.0)).unwrap();
+        let picture = selection.picture(false);
+        assert_eq!(picture.len(), 4 * 4 * 4);
+        assert_eq!(picture[..4], [22, 88, 214, 255]);
+        assert_eq!(selection.picture(true)[3], 255);
     }
 
     #[test]

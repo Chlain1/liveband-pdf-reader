@@ -58,6 +58,8 @@ pub struct Window {
     /// Infos zum Song, über den Noten.
     info: gtk::Revealer,
     info_text: gtk::Label,
+    /// Löscht das Ausgewählte und steht immer daneben.
+    delete: gtk::Button,
     /// Läuft, solange die Infos auch ohne Leisten zu sehen sind.
     info_timer: RefCell<Option<glib::SourceId>>,
     /// Der Song, dessen Infos zuletzt erschienen sind.
@@ -138,6 +140,20 @@ impl Window {
             .build();
         let content = gtk::Overlay::builder().child(&view).build();
         content.add_overlay(&info);
+        let delete = gtk::Button::builder()
+            .child(
+                &adw::ButtonContent::builder()
+                    .icon_name("user-trash-symbolic")
+                    .label("Löschen")
+                    .build(),
+            )
+            .height_request(TOUCH)
+            .halign(gtk::Align::Start)
+            .valign(gtk::Align::Start)
+            .css_classes(["delete-selected"])
+            .visible(false)
+            .build();
+        content.add_overlay(&delete);
 
         // Die Leisten liegen über den Noten, damit die Seite nie springt.
         let bars = adw::ToolbarView::builder()
@@ -212,6 +228,7 @@ impl Window {
             songs,
             info,
             info_text,
+            delete,
             info_timer: RefCell::default(),
             informed: Cell::default(),
             share,
@@ -270,9 +287,15 @@ impl Window {
                     this.remember_after(REMEMBER);
                 }
                 Notice::ViewChanged => this.update_position(),
+                Notice::SelectionChanged => this.place_delete(),
                 Notice::UndoChanged => this.tools.set_can_undo(this.view.can_undo()),
                 Notice::Failed(message) => show_toast(&this.toasts, &message),
             }
+        ));
+        this.delete.connect_clicked(glib::clone!(
+            #[weak]
+            this,
+            move |_| this.view.delete_selected()
         ));
         // Sichert einen Strich, der beim Schließen noch läuft.
         this.window.connect_close_request(glib::clone!(
@@ -310,6 +333,31 @@ impl Window {
         );
         this.add_keys();
         this
+    }
+
+    /// Setzt den Knopf zum Löschen unter die Auswahl. Ist dort kein Platz, dann darüber.
+    fn place_delete(&self) {
+        const GAP: i32 = 10;
+        let selected = self.view.selected();
+        self.delete.set_visible(selected.is_some());
+        let Some(selected) = selected else {
+            return;
+        };
+        let size = |orientation| self.delete.measure(orientation, -1).1;
+        // Die Abstände zählen mit und stammen noch vom vorigen Mal.
+        self.delete.set_margin_start(0);
+        self.delete.set_margin_top(0);
+        let width = size(gtk::Orientation::Horizontal);
+        let height = size(gtk::Orientation::Vertical);
+        let left = selected.x() as i32 + (selected.width() as i32 - width) / 2;
+        let below = (selected.y() + selected.height()) as i32 + GAP;
+        let above = selected.y() as i32 - GAP - height;
+        let first = self.bars.top_bar_height() + GAP;
+        let last = self.view.height() - self.bars.bottom_bar_height() - GAP - height;
+        let top = if below <= last { below } else { above };
+        let right = self.view.width() - GAP - width;
+        self.delete.set_margin_start(left.min(right).max(GAP));
+        self.delete.set_margin_top(top.min(last).max(first));
     }
 
     fn add_library(self: &Rc<Self>) {
@@ -675,7 +723,7 @@ impl Window {
         let page = page_order::place(navigation.order(), navigation.range());
         self.title.set_title(&playing[at.song].title);
         self.title.set_subtitle(&if playing.len() > 1 {
-            format!("Song {} von {} · {page}", at.song + 1, playing.len())
+            format!("Song {}/{} · {page}", at.song + 1, playing.len())
         } else {
             page
         });

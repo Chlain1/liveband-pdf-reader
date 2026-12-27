@@ -154,6 +154,20 @@ impl ToolBar {
         ));
         // Jedes Tippen klappt die Auswahl auf, auch wenn schon gestempelt wird.
         stamp.connect_clicked(move |_| stamps.popup());
+        add(
+            "Auswählen",
+            loop_picture().upcast(),
+            Box::new(glib::clone!(
+                #[weak]
+                view,
+                #[weak]
+                widths,
+                move || {
+                    widths.set_sensitive(false);
+                    view.set_tool(Tool::Lasso);
+                }
+            )),
+        );
         tools.append(&widths);
 
         let undo = icon_button("edit-undo-symbolic", "Rückgängig");
@@ -366,6 +380,34 @@ fn picture(sign: Sign) -> gtk::DrawingArea {
     area
 }
 
+/// Eine gestrichelte Schlinge mit losem Ende.
+fn loop_picture() -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder()
+        .content_width(20)
+        .content_height(20)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    area.set_draw_func(|area, cr, _, _| {
+        cr.set_source_color(&area.color());
+        cr.set_line_width(2.0);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.save().ok();
+        cr.translate(10.5, 8.0);
+        cr.scale(8.5, 6.0);
+        cr.arc(0.0, 0.0, 1.0, 2.2, 2.2 + std::f64::consts::TAU);
+        cr.restore().ok();
+        cr.set_dash(&[3.4, 3.4], 0.0);
+        // Ohne Bild bleibt immer noch der Name des Knopfs.
+        let _ = cr.stroke();
+        cr.set_dash(&[], 0.0);
+        cr.move_to(5.5, 12.9);
+        cr.curve_to(2.5, 14.0, 3.5, 17.0, 6.0, 18.5);
+        let _ = cr.stroke();
+    });
+    area
+}
+
 /// Zeigt die gewählte Stärke und klappt die Auswahl auf.
 fn width_button(choice: &Rc<Choice>) -> gtk::MenuButton {
     let choices = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -433,6 +475,8 @@ fn load_css() {
         .stroke { border-radius: 4px; background-color: currentColor; }
         .song-info { padding: 10px 18px; border-radius: 14px; font-size: 1.15em;
             background-color: rgba(38, 38, 42, 0.95); }
+        .delete-selected { padding: 0 16px; border-radius: 22px; color: white;
+            background: rgb(192, 28, 40); }
     "
     .to_owned();
     for layer in Layer::ALL {

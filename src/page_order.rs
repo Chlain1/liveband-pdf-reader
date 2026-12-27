@@ -37,14 +37,14 @@ pub fn text(order: &[usize], pages: usize) -> String {
     pages.join("-")
 }
 
-/// „Seite 1 von 3“ oder, mit eigener Seitenfolge, „Seite 1 (3 von 4)“. `range`
+/// „Seite 1/3“ oder, mit eigener Seitenfolge, „Seite 1 (3/4)“. `range`
 /// sind die sichtbaren Stellen der Folge.
 pub fn place(order: &[usize], range: Range<usize>) -> String {
     let (first, last, length) = (range.start + 1, range.end, order.len());
     let (name, place) = if first < last {
-        ("Seiten", format!("{first}–{last} von {length}"))
+        ("Seiten", format!("{first}–{last}/{length}"))
     } else {
-        ("Seite", format!("{first} von {length}"))
+        ("Seite", format!("{first}/{length}"))
     };
     if order == plain(length) {
         return format!("{name} {place}");
@@ -62,10 +62,10 @@ mod tests {
 
     #[test]
     fn names_the_visible_pages() {
-        assert_eq!(place(&[0, 1, 2], 1..2), "Seite 2 von 3");
-        assert_eq!(place(&[0, 1, 2], 0..2), "Seiten 1–2 von 3");
-        assert_eq!(place(&[0, 1, 0, 2], 2..3), "Seite 1 (3 von 4)");
-        assert_eq!(place(&[0, 1, 0, 2], 2..4), "Seiten 1, 3 (3–4 von 4)");
+        assert_eq!(place(&[0, 1, 2], 1..2), "Seite 2/3");
+        assert_eq!(place(&[0, 1, 2], 0..2), "Seiten 1–2/3");
+        assert_eq!(place(&[0, 1, 0, 2], 2..3), "Seite 1 (3/4)");
+        assert_eq!(place(&[0, 1, 0, 2], 2..4), "Seiten 1, 3 (3–4/4)");
     }
 
     #[test]
