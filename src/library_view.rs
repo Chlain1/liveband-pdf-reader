@@ -9,9 +9,11 @@ use gtk::{gio, glib};
 
 use crate::backup;
 use crate::library::{self, Library, Place, Song, State};
-use crate::navigation::Position;
+use crate::navigation::Step;
+use crate::page_order;
 use crate::reorder;
 use crate::score_view::Source;
+use crate::touch;
 
 const SONGS: &str = "songs";
 const SETLISTS: &str = "setlists";
@@ -26,12 +28,13 @@ pub const TOUCH: i32 = 44;
 pub struct Track {
     pub title: String,
     pub source: Source,
-    pub pages: usize,
+    /// Seiten in der Reihenfolge, in der sie gespielt werden.
+    pub order: Vec<usize>,
     /// Platz in der Setlist, aus der gespielt wird.
     pub entry: Option<i64>,
 }
 
-type Play = Box<dyn Fn(Vec<Track>, Position)>;
+type Play = Box<dyn Fn(Vec<Track>, Step)>;
 type Command = fn(&Rc<LibraryView>);
 
 pub struct LibraryView {
@@ -46,7 +49,7 @@ pub struct LibraryView {
 }
 
 impl LibraryView {
-    /// `play` öffnet die Songs in der Notenansicht, beginnend an der Position.
+    /// `play` öffnet die Songs in der Notenansicht, beginnend an der Stelle.
     pub fn new(library: Rc<RefCell<Library>>, toasts: &adw::ToastOverlay, play: Play) -> Rc<Self> {
         let songs = SongList::new();
         let song_stack = with_placeholder(
@@ -105,6 +108,15 @@ impl LibraryView {
                 }));
             }
         ));
+
+        touch::connect_swipe(
+            &pages,
+            glib::clone!(
+                #[weak]
+                pages,
+                move |left| pages.set_visible_child_name(if left { SETLISTS } else { SONGS })
+            ),
+        );
 
         let start = adw::ToolbarView::builder().content(&pages).build();
         start.add_top_bar(&header);
@@ -200,7 +212,7 @@ impl LibraryView {
                 path: self.library.borrow().path(song),
                 id: Some(song.id),
             },
-            pages: song.pages,
+            order: song.order.clone(),
             entry: None,
         }
     }
@@ -210,7 +222,7 @@ impl LibraryView {
         let Some(entry) = place.entry else {
             let songs = self.all_songs();
             if let Some(song) = songs.iter().find(|song| song.id == place.song) {
-                self.play_song(song, place.page);
+                self.play_song(song, place.index);
             }
             return;
         };
@@ -223,22 +235,22 @@ impl LibraryView {
         if let Some(song) = entries.iter().position(|other| other.id == entry) {
             // Zurück geht es dann wie vorher in die Setlist.
             self.open_setlist(setlist.id, &setlist.name);
-            let page = place.page;
-            self.play_setlist(setlist.id, Position { song, page });
+            let index = place.index;
+            self.play_setlist(setlist.id, Step { song, index });
         }
     }
 
     // Songs
 
-    fn play_song(&self, song: &Song, page: usize) {
-        (self.play)(vec![self.track(song)], Position { song: 0, page });
+    fn play_song(&self, song: &Song, index: usize) {
+        (self.play)(vec![self.track(song)], Step { song: 0, index });
     }
 
     fn refresh_songs(self: &Rc<Self>) {
         let songs = self.all_songs();
         show_placeholder(&self.song_stack, songs.is_empty());
         self.songs.fill(songs, |song, row| {
-            let edit = icon_button("document-edit-symbolic", "Titel und Interpret bearbeiten");
+            let edit = icon_button("document-edit-symbolic", "Song bearbeiten");
             edit.add_css_class("flat");
             edit.connect_clicked(glib::clone!(
                 #[weak(rename_to = this)]
@@ -263,7 +275,21 @@ impl LibraryView {
         title.set_text(&song.title);
         let artist = adw::EntryRow::builder().title("Interpret").build();
         artist.set_text(&song.artist);
-        let id = song.id;
+        let pages = song.pages;
+        let order = adw::EntryRow::builder()
+            .title("Seitenfolge, z. B. 1-2-1-3")
+            .input_purpose(gtk::InputPurpose::Number)
+            .visible(pages > 1)
+            .build();
+        order.set_text(&page_order::text(&song.order, pages));
+        order.connect_changed(move |order| {
+            if page_order::parse(&order.text(), pages).is_some() {
+                order.remove_css_class("error");
+            } else {
+                order.add_css_class("error");
+            }
+        });
+        let old = song.clone();
         let delete = glib::clone!(
             #[weak(rename_to = this)]
             self,
@@ -271,24 +297,33 @@ impl LibraryView {
             song,
             move || this.ask_delete_song(&song)
         );
-        self.ask(
+        let dialog = self.ask(
             "Song bearbeiten",
             "Speichern",
-            &[&title, &artist],
+            &[&title, &artist, &order],
             Some(Box::new(delete)),
+            move |values| is_filled(values) && page_order::parse(&values[2], pages).is_some(),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |values| {
-                    let result =
-                        this.library
-                            .borrow()
-                            .update_song(id, values[0].trim(), values[1].trim());
+                    let song = Song {
+                        title: values[0].trim().into(),
+                        artist: values[1].trim().into(),
+                        order: page_order::parse(&values[2], pages).unwrap_or_default(),
+                        ..old.clone()
+                    };
+                    let result = this.library.borrow().update_song(&song);
                     this.check(result);
                     this.refresh_songs();
                 }
             ),
         );
+        if pages > 1 {
+            dialog.set_body(&format!(
+                "Das PDF hat {pages} Seiten. Ohne Seitenfolge kommen alle nacheinander."
+            ));
+        }
     }
 
     fn ask_delete_song(self: &Rc<Self>, song: &Song) {
@@ -407,6 +442,7 @@ impl LibraryView {
             "Anlegen",
             &[&name],
             None,
+            is_filled,
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -446,7 +482,7 @@ impl LibraryView {
         page.play.connect_clicked(glib::clone!(
             #[weak(rename_to = this)]
             self,
-            move |_| this.play_setlist(id, Position { song: 0, page: 0 })
+            move |_| this.play_setlist(id, Step::default())
         ));
         // Der Knopf hält die Seite am Leben, bis sie geschlossen wird.
         add.connect_clicked(glib::clone!(
@@ -549,9 +585,9 @@ impl LibraryView {
                 #[weak(rename_to = this)]
                 self,
                 move |_| {
-                    let start = Position {
+                    let start = Step {
                         song: index,
-                        page: 0,
+                        index: 0,
                     };
                     this.play_setlist(setlist, start);
                 }
@@ -567,7 +603,7 @@ impl LibraryView {
         page.focus(to);
     }
 
-    fn play_setlist(&self, id: i64, start: Position) {
+    fn play_setlist(&self, id: i64, start: Step) {
         let entries = self.library.borrow().entries(id);
         let tracks: Vec<_> = self
             .check(entries)
@@ -776,8 +812,9 @@ impl LibraryView {
         confirm: &str,
         fields: &[&adw::EntryRow],
         delete: Option<Box<dyn Fn()>>,
-        done: impl Fn(Vec<glib::GString>) + 'static,
-    ) {
+        valid: impl Fn(&[glib::GString]) -> bool + 'static,
+        done: impl Fn(&[glib::GString]) + 'static,
+    ) -> adw::AlertDialog {
         let list = boxed_list();
         for field in fields {
             field.set_activates_default(true);
@@ -797,20 +834,29 @@ impl LibraryView {
         dialog.add_responses(&[(CANCEL, "Abbrechen"), (CONFIRM, confirm)]);
         dialog.set_response_appearance(CONFIRM, adw::ResponseAppearance::Suggested);
 
-        let filled = |field: &adw::EntryRow| !field.text().trim().is_empty();
-        dialog.set_response_enabled(CONFIRM, filled(fields[0]));
-        fields[0].connect_changed(glib::clone!(
+        let weak: Vec<_> = fields.iter().map(|field| field.downgrade()).collect();
+        let values = move || -> Vec<_> {
+            let text = |field: &glib::WeakRef<adw::EntryRow>| Some(field.upgrade()?.text());
+            weak.iter()
+                .map(|field| text(field).unwrap_or_default())
+                .collect()
+        };
+        let check = Rc::new(glib::clone!(
             #[weak]
             dialog,
-            move |field| dialog.set_response_enabled(CONFIRM, filled(field))
+            #[strong]
+            values,
+            move || dialog.set_response_enabled(CONFIRM, valid(&values()))
         ));
-        let fields: Vec<adw::EntryRow> = fields.iter().map(|field| (*field).clone()).collect();
-        let first = fields[0].clone();
-        dialog.connect_response(Some(CONFIRM), move |_, _| {
-            done(fields.iter().map(|field| field.text()).collect());
-        });
+        check();
+        for field in fields {
+            let check = check.clone();
+            field.connect_changed(move |_| check());
+        }
+        dialog.connect_response(Some(CONFIRM), move |_, _| done(&values()));
         dialog.present(Some(&self.navigation));
-        first.grab_focus();
+        fields[0].grab_focus();
+        dialog
     }
 }
 
@@ -906,6 +952,11 @@ impl SongList {
             self.list.append(&row);
         }
     }
+}
+
+/// Das erste Feld eines Dialogs ist ausgefüllt.
+fn is_filled(values: &[glib::GString]) -> bool {
+    !values[0].trim().is_empty()
 }
 
 /// „1 Song“, „2 Songs“.

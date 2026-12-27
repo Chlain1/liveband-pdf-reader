@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use rusqlite::{Connection, Row, params};
 
 use crate::annotations::{Change, Key, Layer};
+use crate::page_order;
 use crate::renderer;
 
 /// Inhalt des Datenordners.
@@ -19,7 +20,7 @@ pub const TEMPORARY: &str = "backup.tmp";
 const REPLACEMENT: &str = "backup.new";
 
 /// Schritte von einer Version der Datenbank zur nächsten.
-const VERSIONS: [&str; 3] = [
+const VERSIONS: [&str; 4] = [
     "
     CREATE TABLE songs (
         id     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -64,6 +65,11 @@ const VERSIONS: [&str; 3] = [
     INSERT INTO state (dark, locked) VALUES (0, 0);
     PRAGMA user_version = 3;
     ",
+    // Leer: alle Seiten der Reihe nach.
+    "
+    ALTER TABLE songs ADD COLUMN page_order TEXT NOT NULL DEFAULT '';
+    PRAGMA user_version = 4;
+    ",
 ];
 
 type Result<T> = std::result::Result<T, String>;
@@ -73,16 +79,22 @@ pub struct Song {
     pub id: i64,
     pub title: String,
     pub artist: String,
+    /// Seitenzahl des PDFs.
     pub pages: usize,
+    /// Seiten in der Reihenfolge, in der sie gespielt werden.
+    pub order: Vec<usize>,
 }
 
 impl Song {
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
+        let pages = usize::try_from(row.get::<_, i64>("pages")?).unwrap_or(0);
+        let order: String = row.get("page_order")?;
         Ok(Self {
             id: row.get("id")?,
             title: row.get("title")?,
             artist: row.get("artist")?,
-            pages: usize::try_from(row.get::<_, i64>("pages")?).unwrap_or(0),
+            pages,
+            order: page_order::parse(&order, pages).unwrap_or_else(|| page_order::plain(pages)),
         })
     }
 
@@ -126,7 +138,8 @@ pub struct Place {
     pub song: i64,
     /// Platz in der Setlist, aus der gespielt wird.
     pub entry: Option<i64>,
-    pub page: usize,
+    /// Stelle in der Seitenfolge des Songs.
+    pub index: usize,
 }
 
 /// Geprüfte Kopie eines PDFs, die noch nicht in der Bibliothek steht.
@@ -251,10 +264,12 @@ impl Library {
         transaction.commit().map_err(text)
     }
 
-    pub fn update_song(&self, id: i64, title: &str, artist: &str) -> Result<()> {
+    /// Speichert Titel, Interpret und Seitenfolge.
+    pub fn update_song(&self, song: &Song) -> Result<()> {
+        let order = page_order::text(&song.order, song.pages);
         self.execute(
-            "UPDATE songs SET title = ?2, artist = ?3 WHERE id = ?1",
-            params![id, title, artist],
+            "UPDATE songs SET title = ?2, artist = ?3, page_order = ?4 WHERE id = ?1",
+            params![song.id, song.title, song.artist, order],
         )
     }
 
@@ -388,14 +403,14 @@ impl Library {
             .query_row("SELECT * FROM state", [], |row| {
                 let song: Option<i64> = row.get("song_id")?;
                 let entry = row.get("entry_id")?;
-                let page: Option<i64> = row.get("page")?;
+                let index: Option<i64> = row.get("page")?;
                 Ok(State {
                     dark: row.get("dark")?,
                     locked: row.get("locked")?,
                     place: song.map(|song| Place {
                         song,
                         entry,
-                        page: page.and_then(|page| page.try_into().ok()).unwrap_or(0),
+                        index: index.and_then(|index| index.try_into().ok()).unwrap_or(0),
                     }),
                 })
             })
@@ -411,7 +426,7 @@ impl Library {
                 state.locked,
                 place.map(|place| place.song),
                 place.and_then(|place| place.entry),
-                place.map(|place| place.page as i64),
+                place.map(|place| place.index as i64),
             ],
         )
     }
@@ -596,8 +611,12 @@ pub mod tests {
             let mut library = Library::open(&data).unwrap();
             let import = prepare_import(&source, library.folder()).unwrap();
             library.add(import).unwrap();
-            let song = &library.songs().unwrap()[0];
-            library.update_song(song.id, "Neu", "Band").unwrap();
+            let mut song = library.songs().unwrap().remove(0);
+            assert_eq!(song.order, [0, 1, 2]);
+            song.title = "Neu".into();
+            song.artist = "Band".into();
+            song.order = vec![0, 1, 0, 2];
+            library.update_song(&song).unwrap();
         }
         assert_eq!(fs::read(&source).unwrap(), original);
         fs::remove_file(&source).unwrap();
@@ -613,6 +632,7 @@ pub mod tests {
             ),
             ("Neu", "Band", 3)
         );
+        assert_eq!(songs[0].order, [0, 1, 0, 2]);
         assert_eq!(fs::read(library.path(&songs[0])).unwrap(), original);
         assert_eq!(fs::read_dir(library.folder()).unwrap().count(), 1);
     }
@@ -779,6 +799,7 @@ pub mod tests {
         for _ in 0..2 {
             let mut library = Library::open(&data).unwrap();
             assert_eq!(titles(&library, 1), ["Alt"]);
+            assert_eq!(library.songs().unwrap()[0].order, [0, 1]);
             library
                 .save_annotations(1, 0, &[change(Layer::Red, 0, Some(b"x"))])
                 .unwrap();
@@ -801,7 +822,7 @@ pub mod tests {
             place: Some(Place {
                 song: 7,
                 entry: Some(3),
-                page: 4,
+                index: 4,
             }),
         };
         let library = Library::open(&data).unwrap();
@@ -891,6 +912,7 @@ pub mod tests {
             title: "Über den Wolken".into(),
             artist: "Die Band".into(),
             pages: 1,
+            order: vec![0],
         };
         assert!(song.matches(""));
         assert!(song.matches("über"));

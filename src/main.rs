@@ -7,6 +7,7 @@ mod library_view;
 mod margins;
 mod navigation;
 mod page_cache;
+mod page_order;
 mod renderer;
 mod reorder;
 mod score_view;

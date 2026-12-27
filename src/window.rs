@@ -10,7 +10,8 @@ use gtk::{gdk, gio, glib};
 
 use crate::library::{Library, Place, State};
 use crate::library_view::{LibraryView, TOUCH, Track, dark_button, icon_button, show_toast};
-use crate::navigation::{Navigation, Position};
+use crate::navigation::{Navigation, Step};
+use crate::page_order;
 use crate::renderer;
 use crate::score_view::{Notice, ScoreView, Source};
 use crate::tool_bar::ToolBar;
@@ -334,7 +335,7 @@ impl Window {
             Some(Place {
                 song: song?,
                 entry,
-                page: at.page,
+                index: at.index,
             })
         });
         self.save_state(State {
@@ -372,10 +373,10 @@ impl Window {
                         let track = Track {
                             title: title.into_owned(),
                             source: Source { path, id: None },
-                            pages,
+                            order: page_order::plain(pages),
                             entry: None,
                         };
-                        this.play(vec![track], Position { song: 0, page: 0 });
+                        this.play(vec![track], Step::default());
                     }
                     Err(message) => show_toast(
                         &this.toasts,
@@ -386,10 +387,10 @@ impl Window {
         ));
     }
 
-    fn play(&self, tracks: Vec<Track>, start: Position) {
-        let pages = tracks.iter().map(|track| track.pages).collect();
-        let mut navigation = Navigation::new(pages, start.song);
-        navigation.open_page(start.page);
+    fn play(&self, tracks: Vec<Track>, start: Step) {
+        let orders = tracks.iter().map(|track| track.order.clone()).collect();
+        let mut navigation = Navigation::new(orders, start.song);
+        navigation.open(start.index);
         if navigation.current().is_none() {
             return;
         }
@@ -438,7 +439,13 @@ impl Window {
             return;
         };
         let playing = self.playing.borrow();
-        let page = format!("Seite {} von {}", at.page + 1, navigation.page_count());
+        let order = navigation.order();
+        let place = format!("{} von {}", at.index + 1, order.len());
+        let page = if order == page_order::plain(order.len()) {
+            format!("Seite {place}")
+        } else {
+            format!("Seite {} ({place})", order[at.index] + 1)
+        };
         self.title.set_title(&playing[at.song].title);
         self.title.set_subtitle(&if playing.len() > 1 {
             format!("Song {} von {} · {page}", at.song + 1, playing.len())

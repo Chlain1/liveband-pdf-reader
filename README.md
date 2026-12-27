@@ -28,8 +28,12 @@ Auf anderen Distributionen genügt `cargo build --release`. Nötig sind Rust ab
 
 ### Bibliothek
 
+Zwischen Songs und Setlists wechselst du oben oder durch Wischen zur Seite.
+
 - **PDFs importieren:** Plus oben links. Die App legt eigene Kopien an.
 - **Titel und Interpret ändern oder Song löschen:** Stift neben dem Song.
+- **Seitenfolge für Wiederholungen, D.S. und Coda:** Stift neben dem Song, dann
+  zum Beispiel `1-2-1-3` eintragen. Weiterblättern folgt dieser Reihenfolge.
 - **Setlist anlegen:** Reiter „Setlists“, dann Plus oben links.
 - **Setlist füllen und sortieren:** Setlist öffnen, Songs über das Plus
   hinzufügen, am Griff links ziehen oder mit den Pfeilen verschieben.

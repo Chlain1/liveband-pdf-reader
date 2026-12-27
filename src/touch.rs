@@ -1,4 +1,5 @@
-//! Finger auf den Noten: tippen, wischen, zoomen und verschieben.
+//! Finger auf den Noten: tippen, wischen, zoomen und verschieben. In der Bibliothek
+//! nur wischen.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -117,6 +118,24 @@ pub fn connect(
 
     view.add_controller(drag);
     view.add_controller(zoom);
+}
+
+/// Wischen zur Seite, `true` nach links. Listen darin scrollen weiter senkrecht.
+pub fn connect_swipe(widget: &impl IsA<gtk::Widget>, swiped: impl Fn(bool) + 'static) {
+    let drag = gtk::GestureDrag::new();
+    drag.set_touch_only(true);
+    drag.connect_drag_update(|drag, x, y| {
+        if is_swipe(x, y) {
+            // Sonst öffnet das Loslassen, was unter dem Finger liegt.
+            drag.set_state(gtk::EventSequenceState::Claimed);
+        }
+    });
+    drag.connect_drag_end(move |_, x, y| {
+        if is_swipe(x, y) {
+            swiped(x < 0.0);
+        }
+    });
+    widget.add_controller(drag);
 }
 
 fn is_swipe(x: f64, y: f64) -> bool {

@@ -9,9 +9,9 @@ use std::time::Instant;
 use gtk::{gdk, glib, glib::translate::IntoGlib, graphene, prelude::*, subclass::prelude::*};
 
 use crate::annotations::{Area, Change, Key, Pixels, Sheet, Tool, resolution, written};
-use crate::contact::{Contact, Step};
+use crate::contact::{self, Contact};
 use crate::library::Library;
-use crate::navigation::{Navigation, Position};
+use crate::navigation::{Navigation, Position, Step};
 use crate::page_cache::PageCache;
 use crate::renderer::{Event, PageImage, PageKey, Renderer, Viewport};
 use crate::zoom::{Placement, Zoom};
@@ -428,12 +428,14 @@ impl ScoreView {
         let step = contact.step(pressure);
         self.imp().pen.set(Some((tool, contact)));
         match step {
-            Step::Begin => {
+            contact::Step::Begin => {
                 self.on_sheet(x, y, |sheet, x, y| sheet.pen_down(tool, x, y, pressure));
             }
-            Step::Continue => self.on_sheet(x, y, |sheet, x, y| sheet.pen_move(x, y, pressure)),
-            Step::End => self.finish_stroke(),
-            Step::Skip => {}
+            contact::Step::Continue => {
+                self.on_sheet(x, y, |sheet, x, y| sheet.pen_move(x, y, pressure))
+            }
+            contact::Step::End => self.finish_stroke(),
+            contact::Step::Skip => {}
         }
     }
 
@@ -659,7 +661,7 @@ impl ScoreView {
         self.imp().navigation.borrow().clone()
     }
 
-    /// Zeigt die Songs ab der Position in `navigation`.
+    /// Zeigt die Songs ab der Stelle in `navigation`.
     pub fn open(&self, songs: Vec<Source>, navigation: Navigation) {
         self.close();
         let (songs, ids) = songs.into_iter().map(|song| (song.path, song.id)).unzip();
@@ -712,13 +714,19 @@ impl ScoreView {
         self.turn(Navigation::previous_song)
     }
 
-    fn turn(&self, target: impl Fn(&Navigation) -> Option<Position>) -> bool {
+    fn turn(&self, target: impl Fn(&Navigation) -> Option<Step>) -> bool {
         let imp = self.imp();
         {
             let mut navigation = imp.navigation.borrow_mut();
+            let left = navigation.page();
             let target = target(&navigation);
             if !navigation.go(target) {
                 return false;
+            }
+            // Eine wiederholte Seite zeigt beim nächsten Mal auch neue Notizen
+            // im Rand.
+            if let Some(left) = left.filter(|left| navigation.page() != Some(*left)) {
+                imp.written.borrow_mut().remove(&left);
             }
         }
         imp.turned_at.set(Some(Instant::now()));
@@ -754,7 +762,7 @@ impl ScoreView {
                 }
             }
             Event::RenderFailed { key, message } => {
-                if Some(key.position) == self.navigation().current() {
+                if Some(key.position) == self.navigation().page() {
                     if key.crop.is_none() {
                         // Lieber leer als eine falsche Seite.
                         self.finish_stroke();
@@ -778,10 +786,10 @@ impl ScoreView {
         }
         let navigation = self.navigation();
         let dark = self.imp().dark.get();
-        navigation
-            .current()
+        let mut wanted: Vec<_> = navigation
+            .page()
             .into_iter()
-            .chain(navigation.upcoming())
+            .chain(navigation.upcoming_page())
             .map(|position| PageKey {
                 position,
                 viewport,
@@ -789,14 +797,17 @@ impl ScoreView {
                 written: self.written(position),
                 dark,
             })
-            .collect()
+            .collect();
+        // Dieselbe Seite zweimal nacheinander.
+        wanted.dedup();
+        wanted
     }
 
     fn wanted_detail(&self) -> Option<PageKey> {
         let shown = self.imp().shown.borrow();
         shown
             .as_ref()
-            .filter(|shown| Some(shown.position) == self.navigation().current())?
+            .filter(|shown| Some(shown.position) == self.navigation().page())?
             .wanted_detail(self.imp().viewport.get(), self.imp().dark.get())
     }
 
@@ -832,7 +843,7 @@ impl ScoreView {
 
     fn show_current(&self) {
         let imp = self.imp();
-        let Some(position) = self.navigation().current() else {
+        let Some(position) = self.navigation().page() else {
             return;
         };
         let Some(page) = imp.cache.borrow().get(position).cloned() else {

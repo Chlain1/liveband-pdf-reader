@@ -145,13 +145,18 @@ mod tests {
     use super::*;
     use crate::annotations::{Change, Key, Layer};
     use crate::library::tests::{Folder, with_songs};
-    use crate::library::{Place, State};
+    use crate::library::{Place, Song, State};
 
     /// Zwei Songs, eine Setlist und eine Anmerkung.
     fn filled(folder: &Folder) -> Library {
         let mut library = with_songs(folder, &["A", "B"]);
         let songs = library.songs().unwrap();
-        library.update_song(songs[1].id, "B", "Band").unwrap();
+        let song = Song {
+            artist: "Band".into(),
+            order: vec![0, 0],
+            ..songs[1].clone()
+        };
+        library.update_song(&song).unwrap();
         library.create_setlist("Silvester").unwrap();
         let setlist = library.setlists().unwrap()[0].id;
         for song in [&songs[1], &songs[0], &songs[1]] {
@@ -199,7 +204,7 @@ mod tests {
             place: Some(Place {
                 song: 1,
                 entry: None,
-                page: 0,
+                index: 0,
             }),
         };
         target.save_state(&state).unwrap();
@@ -213,6 +218,7 @@ mod tests {
         // Gilt sofort und nach einem Neustart.
         for library in [target, Library::open(&data(&new)).unwrap()] {
             let songs = library.songs().unwrap();
+            assert_eq!((&songs[0].order, &songs[1].order), (&vec![0], &vec![0, 0]));
             assert_eq!(songs, source.songs().unwrap());
             for song in &songs {
                 let pdf = |library: &Library| fs::read(library.path(song)).unwrap();
