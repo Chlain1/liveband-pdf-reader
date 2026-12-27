@@ -369,10 +369,18 @@ impl LibraryView {
             async move {
                 let files = dialog.open_multiple_future(parent.as_ref()).await;
                 if let Some(files) = this.chosen(files) {
-                    this.import(files.iter::<gio::File>().flatten().collect())
-                        .await;
+                    this.start_import(files.iter::<gio::File>().flatten().collect(), false);
                 }
             }
+        ));
+    }
+
+    /// `again` nimmt auch PDFs, die schon in der Bibliothek sind.
+    fn start_import(self: &Rc<Self>, files: Vec<gio::File>, again: bool) {
+        glib::spawn_future_local(glib::clone!(
+            #[strong(rename_to = this)]
+            self,
+            async move { this.import(files, again).await }
         ));
     }
 
@@ -393,10 +401,17 @@ impl LibraryView {
             .ok()
     }
 
-    async fn import(self: &Rc<Self>, files: Vec<gio::File>) {
+    async fn import(self: &Rc<Self>, files: Vec<gio::File>, again: bool) {
         let mut imported = 0;
+        // Schon vorhandene PDFs und die Titel ihrer Songs.
+        let (mut known, mut titles) = (Vec::new(), Vec::new());
         for file in files {
             let folder = self.library.borrow().folder().to_owned();
+            if !again && let Some(title) = self.title_of_copy(&file, folder.clone()).await {
+                known.push(file);
+                titles.push(title);
+                continue;
+            }
             let name = file.basename().unwrap_or_default();
             let prepared =
                 gio::spawn_blocking(move || library::prepare_import(&local_path(&file)?, &folder))
@@ -414,6 +429,48 @@ impl LibraryView {
             count => self.toast(&format!("{count} PDFs importiert")),
         }
         self.refresh_songs();
+        if !known.is_empty() {
+            self.ask_import_again(known, &titles);
+        }
+    }
+
+    /// Titel des Songs, der genau dieses PDF schon hat.
+    async fn title_of_copy(&self, file: &gio::File, folder: PathBuf) -> Option<String> {
+        let path = file.path()?;
+        let id = gio::spawn_blocking(move || library::find_copy(&path, &folder))
+            .await
+            .ok()??;
+        let songs = self.library.borrow().songs().ok()?;
+        let song = songs.into_iter().find(|song| song.id == id)?;
+        Some(song.title)
+    }
+
+    fn ask_import_again(self: &Rc<Self>, files: Vec<gio::File>, titles: &[String]) {
+        let (heading, body) = if let [title] = titles {
+            let name = files[0].basename().unwrap_or_default();
+            let name = name.file_stem().unwrap_or_default().to_string_lossy();
+            (
+                format!("„{name}“ noch einmal importieren?"),
+                format!("Das PDF ist schon als „{title}“ in der Bibliothek."),
+            )
+        } else {
+            (
+                format!("{} PDFs noch einmal importieren?", titles.len()),
+                format!("Schon in der Bibliothek: {}.", shortened(titles)),
+            )
+        };
+        let dialog = self.confirm(
+            &heading,
+            &body,
+            "Trotzdem importieren",
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || this.start_import(files.clone(), true)
+            ),
+        );
+        // Hier geht nichts verloren.
+        dialog.set_response_appearance(DELETE, adw::ResponseAppearance::Default);
     }
 
     // Setlists
@@ -996,6 +1053,21 @@ impl SongList {
             decorate(song, &row);
             self.list.append(&row);
         }
+    }
+}
+
+/// Aufzählung, die auch bei vielen Titeln kurz bleibt.
+fn shortened(titles: &[String]) -> String {
+    const MOST: usize = 5;
+    let names: Vec<String> = titles
+        .iter()
+        .take(MOST)
+        .map(|title| format!("„{title}“"))
+        .collect();
+    let names = names.join(", ");
+    match titles.len().saturating_sub(MOST) {
+        0 => names,
+        more => format!("{names} und {more} weitere"),
     }
 }
 

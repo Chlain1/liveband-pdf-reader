@@ -1,7 +1,7 @@
 //! Songs und Setlists in SQLite, die PDFs als Kopien im Datenordner.
 
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -495,6 +495,37 @@ impl Library {
     }
 }
 
+/// Kennung des Songs, dessen PDF in `folder` genau denselben Inhalt hat. Darf im
+/// Hintergrund laufen.
+pub fn find_copy(source: &Path, folder: &Path) -> Option<i64> {
+    let size = fs::metadata(source).ok()?.len();
+    fs::read_dir(folder).ok()?.flatten().find_map(|entry| {
+        let name = entry.file_name();
+        let id = name.to_str()?.strip_suffix(".pdf")?.parse().ok()?;
+        let same = entry.metadata().ok()?.len() == size
+            && same_content(source, &entry.path()).unwrap_or(false);
+        same.then_some(id)
+    })
+}
+
+/// Vergleicht stückweise, denn Scans können groß sein.
+fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
+    let mut a = BufReader::new(fs::File::open(a)?);
+    let mut b = BufReader::new(fs::File::open(b)?);
+    loop {
+        let (left, right) = (a.fill_buf()?, b.fill_buf()?);
+        let length = left.len().min(right.len());
+        if length == 0 {
+            return Ok(left.len() == right.len());
+        }
+        if left[..length] != right[..length] {
+            return Ok(false);
+        }
+        a.consume(length);
+        b.consume(length);
+    }
+}
+
 /// Prüft und kopiert ein PDF nach `folder`. Darf im Hintergrund laufen.
 pub fn prepare_import(source: &Path, folder: &Path) -> Result<Import> {
     static NUMBER: AtomicU32 = AtomicU32::new(0);
@@ -645,6 +676,33 @@ pub mod tests {
         fs::write(&source, "Text").unwrap();
         assert!(prepare_import(&source, library.folder()).is_err());
         assert_eq!(fs::read_dir(library.folder()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn finds_the_same_pdf_under_another_name() {
+        let folder = Folder::new("copy");
+        let library = with_songs(&folder, &["A"]);
+        let song = library.songs().unwrap().remove(0);
+        // Größer als ein Stück beim Vergleichen.
+        let mut content = vec![7; 100_000];
+        fs::write(library.path(&song), &content).unwrap();
+        // Rest eines abgebrochenen Imports, kein Song.
+        fs::write(library.folder().join("import-1-1.tmp"), &content).unwrap();
+
+        let source = folder.0.join("Anderer Name.pdf");
+        fs::write(&source, &content).unwrap();
+        assert_eq!(find_copy(&source, library.folder()), Some(song.id));
+
+        // Ein Byte anders, ein Byte länger, gar nicht da.
+        content[99_999] = 8;
+        fs::write(&source, &content).unwrap();
+        assert_eq!(find_copy(&source, library.folder()), None);
+        content[99_999] = 7;
+        content.push(7);
+        fs::write(&source, &content).unwrap();
+        assert_eq!(find_copy(&source, library.folder()), None);
+        fs::remove_file(&source).unwrap();
+        assert_eq!(find_copy(&source, library.folder()), None);
     }
 
     #[test]
