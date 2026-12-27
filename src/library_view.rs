@@ -1,18 +1,19 @@
 //! Oberfläche der Bibliothek: Songs, Setlists und Inhalt einer Setlist.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
 
 use crate::backup;
-use crate::library::{self, Library, Place, Song, State};
+use crate::library::{self, Info, Library, Place, Song, State};
 use crate::navigation::Step;
 use crate::page_order;
 use crate::reorder;
 use crate::score_view::Source;
+use crate::share;
 use crate::touch;
 
 const SONGS: &str = "songs";
@@ -27,6 +28,8 @@ pub const TOUCH: i32 = 44;
 /// Ein Song, wie ihn die Notenansicht braucht.
 pub struct Track {
     pub title: String,
+    /// Beim Öffnen kurz zu sehen. Leer, wenn nichts eingetragen ist.
+    pub info: String,
     pub source: Source,
     /// Seiten in der Reihenfolge, in der sie gespielt werden.
     pub order: Vec<usize>,
@@ -36,6 +39,7 @@ pub struct Track {
 
 type Play = Box<dyn Fn(Vec<Track>, Step)>;
 type Command = fn(&Rc<LibraryView>);
+type ShareSetlist = fn(&Rc<LibraryView>, i64, &str);
 
 pub struct LibraryView {
     library: Rc<RefCell<Library>>,
@@ -88,13 +92,7 @@ impl LibraryView {
         let add = icon_button("list-add-symbolic", "PDFs importieren");
         header.pack_start(&add);
         header.pack_end(&dark_button());
-        let menu = gtk::MenuButton::builder()
-            .icon_name("open-menu-symbolic")
-            .tooltip_text("Menü")
-            .valign(gtk::Align::Center)
-            .width_request(TOUCH)
-            .height_request(TOUCH)
-            .build();
+        let (menu, items) = menu_button("open-menu-symbolic", "Menü");
         header.pack_end(&menu);
         pages.connect_visible_child_name_notify(glib::clone!(
             #[weak]
@@ -148,37 +146,25 @@ impl LibraryView {
             this,
             move |_, _| this.refresh_setlists()
         ));
-        this.fill_menu(&menu);
-        this.refresh_songs();
-        this.refresh_setlists();
-        this
-    }
-
-    fn fill_menu(self: &Rc<Self>, menu: &gtk::MenuButton) {
-        let items = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let commands: [(_, Command); 2] = [
+        let commands: [(_, Command); 3] = [
+            ("Setlist aus Datei …", Self::add_shared_setlist),
             ("Backup speichern …", Self::save_backup),
             ("Backup einspielen …", Self::load_backup),
         ];
         for (label, command) in commands {
-            let item = gtk::Button::builder()
-                .child(&gtk::Label::builder().label(label).xalign(0.0).build())
-                .height_request(TOUCH)
-                .css_classes(["flat"])
-                .build();
-            item.connect_clicked(glib::clone!(
-                #[weak(rename_to = this)]
-                self,
-                #[weak]
-                menu,
-                move |_| {
-                    menu.popdown();
-                    command(&this);
-                }
+            items.append(&menu_item(
+                &menu,
+                label,
+                glib::clone!(
+                    #[weak]
+                    this,
+                    move || command(&this)
+                ),
             ));
-            items.append(&item);
         }
-        menu.set_popover(Some(&gtk::Popover::builder().child(&items).build()));
+        this.refresh_songs();
+        this.refresh_setlists();
+        this
     }
 
     pub fn widget(&self) -> &adw::NavigationView {
@@ -208,6 +194,7 @@ impl LibraryView {
     fn track(&self, song: &Song) -> Track {
         Track {
             title: song.title.clone(),
+            info: song.info.summary(),
             source: Source {
                 path: self.library.borrow().path(song),
                 id: Some(song.id),
@@ -282,6 +269,12 @@ impl LibraryView {
             .visible(pages > 1)
             .build();
         order.set_text(&page_order::text(&song.order, pages));
+        let tonality = adw::EntryRow::builder().title("Tonart").build();
+        tonality.set_text(&song.info.tonality);
+        let tempo = adw::EntryRow::builder().title("Tempo, z. B. 120").build();
+        tempo.set_text(&song.info.tempo);
+        let note = adw::EntryRow::builder().title("Notiz").build();
+        note.set_text(&song.info.note);
         order.connect_changed(move |order| {
             if page_order::parse(&order.text(), pages).is_some() {
                 order.remove_css_class("error");
@@ -300,7 +293,7 @@ impl LibraryView {
         let dialog = self.ask(
             "Song bearbeiten",
             "Speichern",
-            &[&title, &artist, &order],
+            &[&title, &artist, &order, &tonality, &tempo, &note],
             Some(Box::new(delete)),
             move |values| is_filled(values) && page_order::parse(&values[2], pages).is_some(),
             glib::clone!(
@@ -311,6 +304,11 @@ impl LibraryView {
                         title: values[0].trim().into(),
                         artist: values[1].trim().into(),
                         order: page_order::parse(&values[2], pages).unwrap_or_default(),
+                        info: Info {
+                            tonality: values[3].trim().into(),
+                            tempo: values[4].trim().into(),
+                            note: values[5].trim().into(),
+                        },
                         ..old.clone()
                     };
                     let result = this.library.borrow().update_song(&song);
@@ -527,6 +525,24 @@ impl LibraryView {
         header.pack_end(&play);
         header.pack_end(&add);
         header.pack_end(&delete);
+        let (share, items) = menu_button("document-send-symbolic", "Weitergeben");
+        header.pack_end(&share);
+        let kinds: [(_, ShareSetlist); 2] = [
+            ("Als Datei für diese App …", Self::share_setlist),
+            ("Als PDF mit Anmerkungen …", Self::share_setlist_pdf),
+        ];
+        for (label, command) in kinds {
+            let title = name.to_owned();
+            items.append(&menu_item(
+                &share,
+                label,
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move || command(&this, id, &title)
+                ),
+            ));
+        }
         let view = adw::ToolbarView::builder().content(&content).build();
         view.add_top_bar(&header);
 
@@ -535,6 +551,7 @@ impl LibraryView {
             list,
             content,
             play,
+            share,
         });
         page.play.connect_clicked(glib::clone!(
             #[weak(rename_to = this)]
@@ -593,6 +610,7 @@ impl LibraryView {
         let entries = self.check(entries).unwrap_or_default();
         show_placeholder(&page.content, entries.is_empty());
         page.play.set_sensitive(!entries.is_empty());
+        page.share.set_sensitive(!entries.is_empty());
         page.list.remove_all();
         let last = entries.len().saturating_sub(1);
         for (index, entry) in entries.iter().enumerate() {
@@ -694,15 +712,7 @@ impl LibraryView {
                 move |_| this.add_to_setlist(&page, &song, &added)
             ));
         });
-        let view = adw::ToolbarView::builder().content(&songs.widget).build();
-        view.add_top_bar(&adw::HeaderBar::new());
-        adw::Dialog::builder()
-            .title("Songs hinzufügen")
-            .content_width(480)
-            .content_height(720)
-            .child(&view)
-            .build()
-            .present(Some(&self.navigation));
+        list_dialog("Songs hinzufügen", &songs.widget).present(Some(&self.navigation));
     }
 
     /// Fragt nach, wenn der Song schon in der Setlist steht.
@@ -745,16 +755,74 @@ impl LibraryView {
         dialog.set_response_appearance(DELETE, adw::ResponseAppearance::Default);
     }
 
-    // Backup
+    // Weitergeben
 
-    fn save_backup(self: &Rc<Self>) {
-        let today = glib::DateTime::now_local().and_then(|now| now.format("%Y-%m-%d"));
-        let name = today.map_or("Noten-Backup.tar".into(), |today| {
-            format!("Noten-Backup {today}.tar")
-        });
+    fn share_setlist(self: &Rc<Self>, id: i64, name: &str) {
+        self.save_as(
+            "Setlist weitergeben",
+            share::file_name(&format!("Setlist {name}"), "tar"),
+            "Setlist wird gespeichert …",
+            "Setlist gespeichert",
+            move |data, target| share::save_setlist(data, id, target),
+        );
+    }
+
+    fn share_setlist_pdf(self: &Rc<Self>, id: i64, name: &str) {
+        let entries = self.library.borrow().entries(id);
+        let Some(entries) = self.check(entries) else {
+            return;
+        };
+        let songs = entries.iter().map(|entry| entry.song.id).collect();
+        self.share_pdf(songs, name);
+    }
+
+    /// Fragt nach dem Ort und schreibt die Songs samt Anmerkungen in ein PDF.
+    pub fn share_pdf(self: &Rc<Self>, songs: Vec<i64>, title: &str) {
+        self.save_as(
+            "Als PDF weitergeben",
+            share::file_name(title, "pdf"),
+            "PDF wird geschrieben …",
+            "PDF gespeichert",
+            move |data, target| share::save_pdf(data, &songs, target),
+        );
+    }
+
+    fn add_shared_setlist(self: &Rc<Self>) {
+        self.open_archive(
+            "Setlist aus Datei",
+            "Setlist wird gelesen …",
+            share::read_setlist,
+            |this, shared| {
+                let added = shared.add_to(&mut this.library.borrow_mut());
+                match added {
+                    Ok(added) => {
+                        let mut message =
+                            format!("„{}“ mit {}", added.setlist, count(added.songs, "Song"));
+                        if added.known > 0 {
+                            message += &format!(", davon {} schon vorhanden", added.known);
+                        }
+                        this.toast(&message);
+                    }
+                    Err(message) => this.alert("Setlist nicht hinzugefügt", &message),
+                }
+                this.refresh_songs();
+                this.refresh_setlists();
+            },
+        );
+    }
+
+    /// Fragt nach einem Ort zum Speichern und schreibt dort im Hintergrund.
+    fn save_as(
+        self: &Rc<Self>,
+        title: &str,
+        name: PathBuf,
+        waiting: &'static str,
+        saved: &'static str,
+        write: impl FnOnce(&Path, &Path) -> Result<(), String> + Send + 'static,
+    ) {
         let dialog = gtk::FileDialog::builder()
-            .title("Backup speichern")
-            .initial_name(name)
+            .title(title)
+            .initial_name(name.to_string_lossy())
             .build();
         let parent = self.window();
         glib::spawn_future_local(glib::clone!(
@@ -765,25 +833,31 @@ impl LibraryView {
                     return;
                 };
                 let data = this.library.borrow().data().to_owned();
-                let saved = this
-                    .wait("Backup wird gespeichert …", move || {
-                        backup::save(&data, &local_path(&file)?)
-                    })
+                let written = this
+                    .wait(waiting, move || write(&data, &local_path(&file)?))
                     .await;
-                match saved {
-                    Ok(()) => this.toast("Backup gespeichert"),
-                    Err(message) => this.alert("Backup nicht gespeichert", &message),
+                match written {
+                    Ok(()) => this.toast(saved),
+                    Err(message) => this.alert("Nicht gespeichert", &message),
                 }
             }
         ));
     }
 
-    fn load_backup(self: &Rc<Self>) {
+    /// Fragt nach einem Archiv dieser App, liest es im Hintergrund mit `read` und
+    /// gibt es dann an `done`.
+    fn open_archive<T: Send + 'static>(
+        self: &Rc<Self>,
+        title: &str,
+        waiting: &'static str,
+        read: fn(&Path, &Path) -> Result<T, String>,
+        done: impl FnOnce(&Rc<Self>, T) + 'static,
+    ) {
         let filter = gtk::FileFilter::new();
-        filter.set_name(Some("Backups"));
+        filter.set_name(Some("Archive (*.tar)"));
         filter.add_pattern("*.tar");
         let dialog = gtk::FileDialog::builder()
-            .title("Backup einspielen")
+            .title(title)
             .default_filter(&filter)
             .build();
         let parent = self.window();
@@ -795,17 +869,40 @@ impl LibraryView {
                     return;
                 };
                 let data = this.library.borrow().data().to_owned();
-                let backup = this
-                    .wait("Backup wird geprüft …", move || {
-                        backup::read(&data, &local_path(&file)?)
-                    })
+                let content = this
+                    .wait(waiting, move || read(&data, &local_path(&file)?))
                     .await;
-                match backup {
-                    Ok(backup) => this.ask_replace(backup),
-                    Err(message) => this.alert("Backup nicht eingespielt", &message),
+                match content {
+                    Ok(content) => done(&this, content),
+                    Err(message) => this.alert("Datei nicht verwendbar", &message),
                 }
             }
         ));
+    }
+
+    // Backup
+
+    fn save_backup(self: &Rc<Self>) {
+        let today = glib::DateTime::now_local().and_then(|now| now.format("%Y-%m-%d"));
+        let name = today.map_or("Noten-Backup.tar".into(), |today| {
+            format!("Noten-Backup {today}.tar")
+        });
+        self.save_as(
+            "Backup speichern",
+            name.into(),
+            "Backup wird gespeichert …",
+            "Backup gespeichert",
+            backup::save,
+        );
+    }
+
+    fn load_backup(self: &Rc<Self>) {
+        self.open_archive(
+            "Backup einspielen",
+            "Backup wird geprüft …",
+            backup::read,
+            Self::ask_replace,
+        );
     }
 
     /// Verworfen wird das Backup mit dem Dialog.
@@ -967,6 +1064,7 @@ struct SetlistPage {
     list: gtk::ListBox,
     content: gtk::Stack,
     play: gtk::Button,
+    share: gtk::MenuButton,
 }
 
 impl SetlistPage {
@@ -1115,11 +1213,54 @@ pub fn switch_button(icon: &str, tooltip: &str, action: &str) -> gtk::ToggleButt
         .build()
 }
 
+/// Knopf mit einem Menü, das noch leer ist.
+pub fn menu_button(icon: &str, tooltip: &str) -> (gtk::MenuButton, gtk::Box) {
+    let items = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let menu = gtk::MenuButton::builder()
+        .icon_name(icon)
+        .tooltip_text(tooltip)
+        .valign(gtk::Align::Center)
+        .width_request(TOUCH)
+        .height_request(TOUCH)
+        .popover(&gtk::Popover::builder().child(&items).build())
+        .build();
+    (menu, items)
+}
+
+pub fn menu_item(menu: &gtk::MenuButton, label: &str, command: impl Fn() + 'static) -> gtk::Button {
+    let item = gtk::Button::builder()
+        .child(&gtk::Label::builder().label(label).xalign(0.0).build())
+        .height_request(TOUCH)
+        .css_classes(["flat"])
+        .build();
+    item.connect_clicked(glib::clone!(
+        #[weak]
+        menu,
+        move |_| {
+            menu.popdown();
+            command();
+        }
+    ));
+    item
+}
+
 pub fn dark_button() -> gtk::ToggleButton {
     switch_button("weather-clear-night-symbolic", "Dunkelmodus", "win.dark")
 }
 
-fn song_row(title: &str, subtitle: &str) -> adw::ActionRow {
+/// Dialog mit einer langen Liste.
+pub fn list_dialog(title: &str, content: &gtk::ScrolledWindow) -> adw::Dialog {
+    let view = adw::ToolbarView::builder().content(content).build();
+    view.add_top_bar(&adw::HeaderBar::new());
+    adw::Dialog::builder()
+        .title(title)
+        .content_width(480)
+        .content_height(720)
+        .child(&view)
+        .build()
+}
+
+pub fn song_row(title: &str, subtitle: &str) -> adw::ActionRow {
     let row = adw::ActionRow::builder().activatable(true).build();
     // Markup vor dem Text abschalten, sonst scheitern Titel mit „&“.
     row.set_use_markup(false);
@@ -1128,7 +1269,7 @@ fn song_row(title: &str, subtitle: &str) -> adw::ActionRow {
     row
 }
 
-fn boxed_list() -> gtk::ListBox {
+pub fn boxed_list() -> gtk::ListBox {
     gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .css_classes(["boxed-list"])
@@ -1136,7 +1277,7 @@ fn boxed_list() -> gtk::ListBox {
         .build()
 }
 
-fn column(children: &[&gtk::Widget]) -> gtk::ScrolledWindow {
+pub fn column(children: &[&gtk::Widget]) -> gtk::ScrolledWindow {
     let column = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(18)

@@ -1,4 +1,4 @@
-//! Hält gerenderte Seiten: nur die aktuelle und die nächste.
+//! Hält gerenderte Seiten: nur was gerade und was als Nächstes zu sehen ist.
 
 use crate::navigation::Position;
 use crate::renderer::PageKey;

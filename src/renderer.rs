@@ -20,14 +20,16 @@ const OPEN_DOCUMENTS: usize = 2;
 /// Längste Kante des Probebilds, auf dem die Ränder gesucht werden.
 const SAMPLE: f64 = 600.0;
 
-/// Verfügbare Fläche in Gerätepixeln.
+/// Verfügbare Fläche in Gerätepixeln. Im Querformat bekommt jede von zwei Seiten
+/// eine halbe.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Viewport {
     pub width: i32,
     pub height: i32,
 }
 
-/// Ausschnitt einer weiter vergrößerten Seite, so groß wie die Anzeigefläche.
+/// Ausschnitt einer weiter vergrößerten Seite, höchstens so groß wie die
+/// Anzeigefläche.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Crop {
     /// Vergrößerung in Schritten von 1/`UNIT`.
@@ -35,6 +37,8 @@ pub struct Crop {
     /// Linke obere Ecke in Pixeln der vergrößerten Seite.
     pub left: i32,
     pub top: i32,
+    pub width: i32,
+    pub height: i32,
 }
 
 impl Crop {
@@ -110,7 +114,7 @@ pub fn page_count(path: &Path) -> Result<usize, String> {
     }
 }
 
-fn open_document(path: &Path) -> Result<poppler::Document, String> {
+pub fn open_document(path: &Path) -> Result<poppler::Document, String> {
     let uri = gio::File::for_path(path).uri();
     poppler::Document::from_file(&uri, None).map_err(|error| error.message().to_owned())
 }
@@ -228,8 +232,8 @@ fn render(
                 .filter(|rest| *rest > 0 && start >= 0)
                 .map(|rest| rest.min(space))
         };
-        width = visible(size.0, crop.left, key.viewport.width).ok_or("Leerer Ausschnitt")?;
-        height = visible(size.1, crop.top, key.viewport.height).ok_or("Leerer Ausschnitt")?;
+        width = visible(size.0, crop.left, crop.width).ok_or("Leerer Ausschnitt")?;
+        height = visible(size.1, crop.top, crop.height).ok_or("Leerer Ausschnitt")?;
         origin = (crop.left as usize, crop.top as usize);
     }
 
@@ -435,6 +439,8 @@ mod tests {
                 zoom: 4 * Crop::UNIT,
                 left,
                 top,
+                width: 100,
+                height: 100,
             }),
             ..key(0, 0)
         };

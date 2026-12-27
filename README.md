@@ -33,6 +33,8 @@ Zwischen Songs und Setlists wechselst du oben oder durch Wischen zur Seite.
 - **PDFs importieren:** Plus oben links. Die App legt eigene Kopien an. Ist ein
   PDF schon in der Bibliothek, fragt sie nach.
 - **Titel und Interpret ändern oder Song löschen:** Stift neben dem Song.
+- **Tonart, Tempo und Notiz:** ebenfalls über den Stift. Die Angaben erscheinen
+  oben, wenn der Song beginnt, und immer, wenn die Leisten zu sehen sind.
 - **Seitenfolge für Wiederholungen, D.S. und Coda:** Stift neben dem Song, dann
   zum Beispiel `1-2-1-3` eintragen. Weiterblättern folgt dieser Reihenfolge.
 - **Setlist anlegen:** Reiter „Setlists“, dann Plus oben links.
@@ -53,17 +55,37 @@ Zwischen Songs und Setlists wechselst du oben oder durch Wischen zur Seite.
 | Stift | schreiben, dicker mit mehr Druck |
 | Radierer-Ende des Stifts | radieren |
 
-In der oberen Leiste stehen vier Farben, Textmarker, Radierer, Stiftstärke und
-Rückgängig (10 Schritte). Anmerkungen speichert die App von selbst.
+In der oberen Leiste stehen vier Farben, Textmarker, Radierer, Text und Zeichen,
+Stiftstärke und Rückgängig (10 Schritte, bis zum Umblättern). Anmerkungen
+speichert die App von selbst.
+
+- **Text und Zeichen:** Akkord zusammentippen, eigenen Text schreiben oder ein
+  Zeichen wählen, zum Beispiel Atemzeichen oder Fermate. Dann mit dem Stift auf
+  die Stelle tippen und vor dem Absetzen zurechtschieben. Farbe und Größe kommen
+  von der letzten Farbe und der Stiftstärke.
+- **Zwei Seiten:** Im Querformat stehen zwei Seiten eines Songs nebeneinander.
+- **Halbe Seiten blättern** (Menü mit den drei Punkten): Oben steht schon die
+  nächste Seite, unten noch der Rest der aktuellen. Im Querformat wechselt zuerst
+  die linke Seite.
 
 Weiße Ränder schneidet die App beim Anzeigen ab, damit die Noten größer sind.
 Anmerkungen im Rand bleiben sichtbar. Um dort zu schreiben, vorher vergrößern.
 
+- **Songliste** (untere Leiste): springt direkt zu einem Song der Setlist.
 - **Schloss:** sperrt das Zeichnen, damit auf der Bühne nichts passiert.
 - **Mond:** Dunkelmodus mit hellen Noten auf Schwarz.
 
 Solange die App zu sehen ist, bleibt der Bildschirm an. Nach einem Absturz oder
 Neustart öffnet sie wieder dieselbe Seite.
+
+### Weitergeben
+
+- **Setlist als Datei:** Setlist öffnen, Knopf mit dem Pfeil, „Als Datei für diese
+  App“. In der Bibliothek der anderen über das Menü mit „Setlist aus Datei“
+  hinzufügen. Songs, die es dort schon gibt, bleiben mit ihren Anmerkungen, wie
+  sie sind.
+- **Als PDF mit Anmerkungen:** am selben Knopf für die ganze Setlist, in den Noten
+  über die drei Punkte für einen Song. Das PDF lässt sich überall öffnen.
 
 ### Backup
 

@@ -1,6 +1,7 @@
-//! Werkzeuge zum Beschriften: Farben, Textmarker, Radierer, Rückgängig, Sperre.
+//! Werkzeuge zum Beschriften: Farben, Textmarker, Radierer, Stempel, Rückgängig,
+//! Sperre.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::{gdk, glib, prelude::*};
@@ -8,6 +9,7 @@ use gtk::{gdk, glib, prelude::*};
 use crate::annotations::{Layer, Tool, Width};
 use crate::library_view::{TOUCH, icon_button, switch_button};
 use crate::score_view::ScoreView;
+use crate::stamps::{MOST_LETTERS, Sign, Stamp};
 
 pub struct ToolBar {
     widget: gtk::Box,
@@ -16,13 +18,55 @@ pub struct ToolBar {
     undo: gtk::Button,
 }
 
+/// Was die Knöpfe zusammen einstellen.
+struct Choice {
+    view: glib::WeakRef<ScoreView>,
+    /// Farbe von Stift und Stempel, auch solange Marker oder Radierer dran sind.
+    layer: Cell<Layer>,
+    width: Cell<Width>,
+    stamp: RefCell<Stamp>,
+    /// Es wird gestempelt statt geschrieben.
+    stamping: Cell<bool>,
+}
+
+impl Choice {
+    fn write(&self, layer: Layer) {
+        self.layer.set(layer);
+        self.stamping.set(false);
+        self.apply();
+    }
+
+    fn stamp(&self) {
+        self.stamping.set(true);
+        self.apply();
+    }
+
+    fn apply(&self) {
+        let Some(view) = self.view.upgrade() else {
+            return;
+        };
+        let (layer, width) = (self.layer.get(), self.width.get());
+        if self.stamping.get() {
+            view.set_stamp(&self.stamp.borrow(), width.letters());
+            view.set_tool(Tool::Stamp(layer, width));
+        } else {
+            view.set_tool(Tool::Pen(layer, width));
+        }
+    }
+}
+
 impl ToolBar {
     pub fn new(view: &ScoreView) -> Self {
         load_css();
         let tools = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        // Farbe und Stärke des Stifts, auch solange Marker oder Radierer dran sind.
-        let pen = Rc::new(Cell::new((Layer::Red, Width::Medium)));
-        let widths = width_button(view, &pen);
+        let choice = Rc::new(Choice {
+            view: view.downgrade(),
+            layer: Cell::new(Layer::Red),
+            width: Cell::new(Width::Medium),
+            stamp: RefCell::new(Stamp::Sign(Sign::Breath)),
+            stamping: Cell::new(false),
+        });
+        let widths = width_button(&choice);
 
         let mut group: Option<gtk::ToggleButton> = None;
         let mut add = |name: &str, content: gtk::Widget, choose: Box<dyn Fn()>| {
@@ -43,7 +87,8 @@ impl ToolBar {
             // Das erste Werkzeug ist gewählt.
             button.set_active(group.is_none());
             tools.append(&button);
-            group.get_or_insert(button);
+            group.get_or_insert(button.clone());
+            button
         };
         for (layer, name) in [
             (Layer::Red, "Rot"),
@@ -53,16 +98,12 @@ impl ToolBar {
         ] {
             let choose = glib::clone!(
                 #[weak]
-                view,
-                #[weak]
                 widths,
                 #[strong]
-                pen,
+                choice,
                 move || {
-                    let (_, width) = pen.get();
-                    pen.set((layer, width));
                     widths.set_sensitive(true);
-                    view.set_tool(Tool::Pen(layer, width));
+                    choice.write(layer);
                 }
             );
             add(name, swatch(layer).upcast(), Box::new(choose));
@@ -87,6 +128,29 @@ impl ToolBar {
             );
             add(name, content, Box::new(choose));
         }
+        let stamp = add(
+            "Text und Zeichen",
+            gtk::Image::from_icon_name("insert-text-symbolic").upcast(),
+            Box::new(glib::clone!(
+                #[weak]
+                widths,
+                #[strong]
+                choice,
+                move || {
+                    widths.set_sensitive(true);
+                    choice.stamp();
+                }
+            )),
+        );
+        let stamps = stamp_popover(&choice);
+        stamps.set_parent(&stamp);
+        stamp.connect_destroy(glib::clone!(
+            #[weak]
+            stamps,
+            move |_| stamps.unparent()
+        ));
+        // Jedes Tippen klappt die Auswahl auf, auch wenn schon gestempelt wird.
+        stamp.connect_clicked(move |_| stamps.popup());
         tools.append(&widths);
 
         let undo = icon_button("edit-undo-symbolic", "Rückgängig");
@@ -150,12 +214,147 @@ fn swatch(layer: Layer) -> gtk::Box {
         .build()
 }
 
-/// Zeigt die gewählte Stiftstärke und klappt die Auswahl auf.
-fn width_button(view: &ScoreView, pen: &Rc<Cell<(Layer, Width)>>) -> gtk::MenuButton {
+/// Auswahl der Stempel: eigener Text, Bausteine für Akkorde und fertige Zeichen.
+fn stamp_popover(choice: &Rc<Choice>) -> gtk::Popover {
+    const COLUMNS: usize = 8;
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
+    let popover = gtk::Popover::builder().child(&content).build();
+    let choose = Rc::new(glib::clone!(
+        #[strong]
+        choice,
+        #[weak]
+        popover,
+        move |stamp| {
+            choice.stamp.replace(stamp);
+            choice.stamp();
+            popover.popdown();
+        }
+    ));
+
+    let entry = gtk::Entry::builder()
+        .placeholder_text("Text oder Akkord")
+        .max_length(MOST_LETTERS)
+        .hexpand(true)
+        .height_request(TOUCH)
+        .secondary_icon_name("edit-clear-symbolic")
+        .secondary_icon_tooltip_text("Leeren")
+        .build();
+    entry.connect_icon_release(|entry, _| entry.set_text(""));
+    let accept = icon_button("object-select-symbolic", "Diesen Text stempeln");
+    accept.add_css_class("suggested-action");
+    accept.set_sensitive(false);
+    entry.connect_changed(glib::clone!(
+        #[weak]
+        accept,
+        move |entry| accept.set_sensitive(!entry.text().trim().is_empty())
+    ));
+    let use_text = Rc::new(glib::clone!(
+        #[weak]
+        entry,
+        #[strong]
+        choose,
+        move || {
+            let text = entry.text().trim().to_owned();
+            if !text.is_empty() {
+                choose(Stamp::Text(text));
+            }
+        }
+    ));
+    accept.connect_clicked(glib::clone!(
+        #[strong]
+        use_text,
+        move |_| use_text()
+    ));
+    entry.connect_activate(move |_| use_text());
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    line.append(&entry);
+    line.append(&accept);
+    content.append(&line);
+
+    let grid = gtk::Grid::builder()
+        .row_spacing(2)
+        .column_spacing(2)
+        .build();
+    let add = |index: usize, child: &gtk::Widget, name: &str| {
+        let button = gtk::Button::builder()
+            .child(child)
+            .tooltip_text(name)
+            .width_request(TOUCH)
+            .height_request(TOUCH)
+            .css_classes(["flat"])
+            .build();
+        grid.attach(
+            &button,
+            (index % COLUMNS) as i32,
+            (index / COLUMNS) as i32,
+            1,
+            1,
+        );
+        button
+    };
+    let parts = [
+        "C", "D", "E", "F", "G", "A", "B", "H", "#", "b", "m", "7", "maj7", "sus4", "dim", "/",
+    ];
+    for (index, part) in parts.into_iter().enumerate() {
+        let button = add(index, gtk::Label::new(Some(part)).upcast_ref(), part);
+        button.connect_clicked(glib::clone!(
+            #[weak]
+            entry,
+            move |_| entry.set_text(&format!("{}{part}", entry.text()))
+        ));
+    }
+    for (index, sign) in Sign::ALL.into_iter().enumerate() {
+        let button = add(parts.len() + index, picture(sign).upcast_ref(), sign.name());
+        button.connect_clicked(glib::clone!(
+            #[strong]
+            choose,
+            move |_| choose(Stamp::Sign(sign))
+        ));
+    }
+    content.append(&grid);
+    // Nicht ins Textfeld, sonst käme jedes Mal die Bildschirmtastatur.
+    popover.connect_show(move |_| {
+        if let Some(first) = grid.child_at(0, 0) {
+            first.grab_focus();
+        }
+    });
+    popover
+}
+
+/// Das Zeichen als Bild auf einem Knopf.
+fn picture(sign: Sign) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder()
+        .content_width(32)
+        .content_height(30)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    area.set_draw_func(move |area, cr, width, height| {
+        let (width, height) = (f64::from(width), f64::from(height));
+        let size = sign.size();
+        let scale = (width / size.0).min(height / size.1);
+        cr.set_source_color(&area.color());
+        cr.translate(width / 2.0, height / 2.0);
+        cr.scale(scale, scale);
+        // Ohne Bild bleibt immer noch der Name des Knopfs.
+        let _ = sign.draw(cr);
+    });
+    area
+}
+
+/// Zeigt die gewählte Stärke und klappt die Auswahl auf.
+fn width_button(choice: &Rc<Choice>) -> gtk::MenuButton {
     let choices = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     let popover = gtk::Popover::builder().child(&choices).build();
     let menu = gtk::MenuButton::builder()
-        .tooltip_text("Stiftstärke")
+        .tooltip_text("Stärke und Größe")
         .width_request(TOUCH)
         .height_request(TOUCH)
         .valign(gtk::Align::Center)
@@ -176,16 +375,13 @@ fn width_button(view: &ScoreView, pen: &Rc<Cell<(Layer, Width)>>) -> gtk::MenuBu
             .child(&line(width))
             .build();
         button.connect_clicked(glib::clone!(
-            #[weak]
-            view,
+            #[strong]
+            choice,
             #[weak]
             menu,
-            #[strong]
-            pen,
             move |_| {
-                let (layer, _) = pen.get();
-                pen.set((layer, width));
-                view.set_tool(Tool::Pen(layer, width));
+                choice.width.set(width);
+                choice.apply();
                 menu.set_child(Some(&line(width)));
                 menu.popdown();
             }
@@ -218,6 +414,8 @@ fn load_css() {
     let mut css = "
         .swatch { border-radius: 9px; box-shadow: inset 0 0 0 1px alpha(currentColor, 0.3); }
         .stroke { border-radius: 4px; background-color: currentColor; }
+        .song-info { padding: 10px 18px; border-radius: 14px; font-size: 1.15em;
+            background-color: rgba(38, 38, 42, 0.95); }
     "
     .to_owned();
     for layer in Layer::ALL {

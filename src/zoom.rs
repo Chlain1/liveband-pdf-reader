@@ -40,7 +40,8 @@ impl Zoom {
         self.steps > Crop::UNIT
     }
 
-    /// `page` ist die Größe der ganzen Seite ohne Zoom, samt weißem Rand.
+    /// `page` ist die Größe der ganzen Seite ohne Zoom, samt weißem Rand. Bei
+    /// zwei Seiten die Größe von beiden zusammen.
     pub fn placement(self, page: (f64, f64), viewport: Viewport) -> Placement {
         let fit = f64::from(self.steps) / f64::from(Crop::UNIT);
         // Ganze Pixel, damit die Seite scharf bleibt.
@@ -90,14 +91,9 @@ impl Zoom {
         }
     }
 
-    /// Der sichtbare Ausschnitt. `None`, wenn die ganze Seite zu sehen ist.
-    pub fn crop(self, page: (f64, f64), viewport: Viewport) -> Option<Crop> {
-        let place = self.placement(page, viewport);
-        self.is_active().then(|| Crop {
-            zoom: self.steps,
-            left: (-place.left).max(0.0) as i32,
-            top: (-place.top).max(0.0) as i32,
-        })
+    /// Vergrößerung in Schritten von 1/`Crop::UNIT`.
+    pub fn steps(self) -> i32 {
+        self.steps
     }
 }
 
@@ -131,7 +127,6 @@ mod tests {
             fit: 1.0,
         };
         assert_eq!(whole(), expected);
-        assert_eq!(Zoom::default().crop(PAGE, VIEWPORT), None);
     }
 
     #[test]
@@ -160,9 +155,6 @@ mod tests {
         let far = zoom.moved(start, (-9999.0, -9999.0));
         let place = far.placement(PAGE, VIEWPORT);
         assert_eq!((place.left, place.top), (-1280.0, 1920.0 - 3622.0));
-
-        let crop = far.crop(PAGE, VIEWPORT).unwrap();
-        assert_eq!((crop.left, crop.top), (1280, 1702));
     }
 
     #[test]
@@ -177,7 +169,6 @@ mod tests {
         let zoom = Zoom::pinched(start, 1.5, (0.0, 0.0), (0.0, 0.0));
         let place = zoom.placement(page, viewport);
         assert_eq!(place.left, 281.0);
-        assert_eq!(zoom.crop(page, viewport).unwrap().left, 0);
     }
 
     #[test]

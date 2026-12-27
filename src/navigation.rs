@@ -1,5 +1,7 @@
 //! Ablauf einer Folge von Songs. Bewusst ohne GTK, damit er testbar bleibt.
 
+use std::collections::BTreeSet;
+use std::ops::Range;
 use std::rc::Rc;
 
 /// Eine Seite im PDF eines Songs.
@@ -17,12 +19,44 @@ pub struct Step {
     pub index: usize,
 }
 
+/// Was gleichzeitig zu sehen ist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    One(Position),
+    /// Zwei Seiten nebeneinander. Rechts fehlt eine, wenn der Song vorher endet.
+    Pair(Position, Option<Position>),
+    /// Oben schon die nächste Seite, unten noch die aktuelle.
+    Halves {
+        top: Position,
+        bottom: Position,
+    },
+}
+
+impl View {
+    pub fn positions(self) -> impl Iterator<Item = Position> {
+        let (first, second) = match self {
+            Self::One(page) => (page, None),
+            Self::Pair(left, right) => (left, right),
+            Self::Halves { top, bottom } => (top, Some(bottom)),
+        };
+        std::iter::once(first).chain(second)
+    }
+}
+
 /// Ein einzelner Song ist eine Folge mit einem Eintrag.
 #[derive(Debug, Clone, Default)]
 pub struct Navigation {
     /// Seitenfolge je Song.
     orders: Rc<Vec<Vec<usize>>>,
     current: Option<Step>,
+    /// Zwei Seiten nebeneinander haben Platz.
+    pairs: bool,
+    /// Songs mit Seiten im Querformat. Davon passt immer nur eine.
+    wide: Rc<BTreeSet<usize>>,
+    /// Weiter geht es in halben Schritten.
+    halves: bool,
+    /// Die erste Hälfte ist schon umgeblättert.
+    turned: bool,
 }
 
 impl Navigation {
@@ -30,7 +64,7 @@ impl Navigation {
     pub fn new(orders: Vec<Vec<usize>>, start: usize) -> Self {
         let mut navigation = Self {
             orders: Rc::new(orders),
-            current: None,
+            ..Self::default()
         };
         navigation.current = navigation.first_step_from(start);
         navigation
@@ -46,49 +80,98 @@ impl Navigation {
         self.current.map_or(&[], |at| &self.orders[at.song])
     }
 
-    /// Die aufgeschlagene Seite.
-    pub fn page(&self) -> Option<Position> {
-        self.current.map(|at| self.page_at(at))
+    /// Stellen in der Seitenfolge, die an der aktuellen Stelle zu sehen sind.
+    pub fn range(&self) -> Range<usize> {
+        self.current.map_or(0..0, |at| self.range_at(at))
     }
 
-    /// Die Seite nach dem Weiterblättern.
-    pub fn upcoming_page(&self) -> Option<Position> {
-        self.upcoming().map(|at| self.page_at(at))
-    }
-
-    fn page_at(&self, at: Step) -> Position {
-        Position {
-            song: at.song,
-            page: self.orders[at.song][at.index],
+    fn range_at(&self, at: Step) -> Range<usize> {
+        if self.is_paired(at.song) {
+            // Immer dieselben Paare, egal woher man kommt.
+            let left = at.index - at.index % 2;
+            left..(left + 2).min(self.orders[at.song].len())
+        } else {
+            at.index..at.index + 1
         }
     }
 
-    /// Einen Schritt weiter, am Songende der Anfang des nächsten Songs.
+    fn is_paired(&self, song: usize) -> bool {
+        self.pairs && self.orders[song].len() > 1 && !self.wide.contains(&song)
+    }
+
+    /// Was gerade zu sehen ist.
+    pub fn view(&self) -> Option<View> {
+        let view = self.view_at(self.current?);
+        if self.turned {
+            Some(self.half_view().unwrap_or(view))
+        } else {
+            Some(view)
+        }
+    }
+
+    /// Was nach dem Weiterblättern zu sehen ist, ohne halben Schritt.
+    pub fn upcoming_view(&self) -> Option<View> {
+        self.upcoming().map(|at| self.view_at(at))
+    }
+
+    fn view_at(&self, at: Step) -> View {
+        let page = |index: usize| Position {
+            song: at.song,
+            page: self.orders[at.song][index],
+        };
+        let range = self.range_at(at);
+        if self.is_paired(at.song) {
+            let right = Some(range.start + 1).filter(|right| range.contains(right));
+            View::Pair(page(range.start), right.map(page))
+        } else {
+            View::One(page(range.start))
+        }
+    }
+
+    /// Die Ansicht zwischen dieser und der nächsten Stelle. `None`, wenn der Song
+    /// hier endet oder sich dabei nichts ändern würde.
+    fn half_view(&self) -> Option<View> {
+        let at = self.current?;
+        let next = self.upcoming().filter(|next| next.song == at.song)?;
+        let (now, then) = (self.view_at(at), self.view_at(next));
+        let half = match (now, then) {
+            (View::One(bottom), View::One(top)) if top != bottom => View::Halves { top, bottom },
+            (View::Pair(_, right), View::Pair(left, _)) => View::Pair(left, right),
+            _ => return None,
+        };
+        (half != now && half != then).then_some(half)
+    }
+
+    /// Eine Stelle weiter, am Songende der Anfang des nächsten Songs.
     pub fn upcoming(&self) -> Option<Step> {
         let at = self.current?;
-        if at.index + 1 < self.orders[at.song].len() {
-            Some(Step {
-                index: at.index + 1,
-                ..at
-            })
+        let index = self.range_at(at).end;
+        if index < self.orders[at.song].len() {
+            Some(Step { index, ..at })
         } else {
             self.next_song()
         }
     }
 
-    /// Einen Schritt zurück, am Songanfang das Ende des vorigen Songs.
+    /// Eine Stelle zurück, am Songanfang das Ende des vorigen Songs.
     pub fn preceding(&self) -> Option<Step> {
         let at = self.current?;
-        if at.index > 0 {
-            Some(Step {
-                index: at.index - 1,
+        let last = |song: usize, end: usize| {
+            let at = Step {
+                song,
+                index: end - 1,
+            };
+            Step {
+                index: self.range_at(at).start,
                 ..at
-            })
-        } else {
-            self.previous_song().map(|previous| Step {
-                index: self.orders[previous.song].len() - 1,
-                ..previous
-            })
+            }
+        };
+        match self.range_at(at).start {
+            0 => {
+                let song = self.previous_song()?.song;
+                Some(last(song, self.orders[song].len()))
+            }
+            start => Some(last(at.song, start)),
         }
     }
 
@@ -103,10 +186,36 @@ impl Navigation {
         Some(Step { song, index: 0 })
     }
 
+    /// Anfang eines Songs. `None`, wenn es ihn nicht gibt oder er leer ist.
+    pub fn song(&self, song: usize) -> Option<Step> {
+        self.first_step_from(song).filter(|at| at.song == song)
+    }
+
+    /// Blättert weiter, auf Wunsch erst zur Hälfte. `false` am Ende.
+    pub fn forward(&mut self) -> bool {
+        if self.halves && !self.turned && self.half_view().is_some() {
+            self.turned = true;
+            return true;
+        }
+        self.go(self.upcoming())
+    }
+
+    /// Nimmt das letzte `forward` zurück. `false` am Anfang.
+    pub fn back(&mut self) -> bool {
+        if self.turned {
+            self.turned = false;
+            return true;
+        }
+        let went = self.go(self.preceding());
+        self.turned = went && self.halves && self.half_view().is_some();
+        went
+    }
+
     /// Springt zu einer Stelle aus den Methoden oben. `false` bei `None`.
     pub fn go(&mut self, target: Option<Step>) -> bool {
         if target.is_some() {
             self.current = target;
+            self.turned = false;
         }
         target.is_some()
     }
@@ -117,7 +226,31 @@ impl Navigation {
             && let Some(at) = &mut self.current
         {
             at.index = index;
+            self.turned = false;
         }
+    }
+
+    /// Schaltet halbe Schritte ein oder aus.
+    pub fn set_halves(&mut self, halves: bool) {
+        self.halves = halves;
+        self.turned = false;
+    }
+
+    /// Haben zwei Seiten nebeneinander Platz? `true`, wenn das neu ist.
+    pub fn set_pairs(&mut self, pairs: bool) -> bool {
+        let changed = std::mem::replace(&mut self.pairs, pairs) != pairs;
+        self.turned &= !changed;
+        changed
+    }
+
+    /// Dieser Song hat eine Seite im Querformat. `true`, wenn das neu ist.
+    pub fn set_wide(&mut self, song: usize) -> bool {
+        let new = !self.wide.contains(&song);
+        if new {
+            Rc::make_mut(&mut self.wide).insert(song);
+            self.turned = false;
+        }
+        new
     }
 
     fn first_step_from(&self, song: usize) -> Option<Step> {
@@ -140,29 +273,61 @@ mod tests {
         Navigation::new(pages.iter().map(|pages| plain(*pages)).collect(), start)
     }
 
-    /// Alle Seiten, die man mit wiederholtem `step` sieht.
-    fn walk(
-        navigation: &mut Navigation,
-        step: fn(&Navigation) -> Option<Step>,
-    ) -> Vec<(usize, usize)> {
+    /// Alle Ansichten, die man mit wiederholtem `step` sieht.
+    fn views(navigation: &mut Navigation, step: fn(&mut Navigation) -> bool) -> Vec<View> {
         let mut seen = Vec::new();
         loop {
-            let page = navigation.page().unwrap();
-            seen.push((page.song, page.page));
-            let target = step(navigation);
-            if !navigation.go(target) {
+            seen.push(navigation.view().unwrap());
+            if !step(navigation) {
                 return seen;
             }
         }
+    }
+
+    /// Dasselbe, wenn immer nur eine Seite zu sehen ist.
+    fn walk(navigation: &mut Navigation, step: fn(&mut Navigation) -> bool) -> Vec<(usize, usize)> {
+        let page = |view: View| match view {
+            View::One(page) => (page.song, page.page),
+            other => panic!("{other:?}"),
+        };
+        views(navigation, step).into_iter().map(page).collect()
+    }
+
+    fn page(song: usize, page: usize) -> Position {
+        Position { song, page }
+    }
+
+    fn one(song: usize, number: usize) -> View {
+        View::One(page(song, number))
+    }
+
+    fn pair(left: usize, right: usize) -> View {
+        View::Pair(page(0, left), Some(page(0, right)))
+    }
+
+    fn halves(top: usize, bottom: usize) -> View {
+        View::Halves {
+            top: page(0, top),
+            bottom: page(0, bottom),
+        }
+    }
+
+    /// Vorwärts bis zum Ende, und zurück kommt genau dasselbe.
+    fn there_and_back(navigation: &mut Navigation) -> Vec<View> {
+        let forward = views(navigation, Navigation::forward);
+        let mut back = views(navigation, Navigation::back);
+        back.reverse();
+        assert_eq!(back, forward);
+        forward
     }
 
     #[test]
     fn single_song_stops_at_both_ends() {
         let mut nav = songs(&[2], 0);
         assert_eq!(nav.preceding(), None);
-        assert_eq!(walk(&mut nav, Navigation::upcoming), [(0, 0), (0, 1)]);
+        assert_eq!(walk(&mut nav, Navigation::forward), [(0, 0), (0, 1)]);
         assert_eq!(nav.current(), at(0, 1));
-        assert_eq!(nav.upcoming_page(), None);
+        assert_eq!(nav.upcoming_view(), None);
         assert_eq!(nav.next_song(), None);
         assert_eq!(nav.previous_song(), None);
     }
@@ -171,9 +336,9 @@ mod tests {
     fn whole_setlist_forward_and_back() {
         let mut nav = songs(&[2, 1, 3], 0);
         let mut order = vec![(0, 0), (0, 1), (1, 0), (2, 0), (2, 1), (2, 2)];
-        assert_eq!(walk(&mut nav, Navigation::upcoming), order);
+        assert_eq!(walk(&mut nav, Navigation::forward), order);
         order.reverse();
-        assert_eq!(walk(&mut nav, Navigation::preceding), order);
+        assert_eq!(walk(&mut nav, Navigation::back), order);
     }
 
     #[test]
@@ -181,14 +346,14 @@ mod tests {
         // 1-2-1-3, dann ein Song, von dem nur Seite 2 gespielt wird.
         let mut nav = Navigation::new(vec![vec![0, 1, 0, 2], vec![1], vec![0]], 0);
         let mut order = vec![(0, 0), (0, 1), (0, 0), (0, 2), (1, 1), (2, 0)];
-        assert_eq!(walk(&mut nav, Navigation::upcoming), order);
+        assert_eq!(walk(&mut nav, Navigation::forward), order);
         order.reverse();
-        assert_eq!(walk(&mut nav, Navigation::preceding), order);
+        assert_eq!(walk(&mut nav, Navigation::back), order);
 
         // Beim zweiten Mal Seite 1 geht es mit Seite 3 weiter.
         nav.open(2);
-        assert_eq!(nav.page(), Some(Position { song: 0, page: 0 }));
-        assert_eq!(nav.upcoming_page(), Some(Position { song: 0, page: 2 }));
+        assert_eq!(nav.view(), Some(one(0, 0)));
+        assert_eq!(nav.upcoming_view(), Some(one(0, 2)));
         assert_eq!(nav.next_song(), at(1, 0));
     }
 
@@ -203,10 +368,25 @@ mod tests {
     }
 
     #[test]
+    fn jumps_to_the_start_of_any_song() {
+        let mut nav = Navigation::new(vec![vec![0, 1], vec![], vec![2, 0, 2]], 0);
+        assert!(nav.go(nav.song(2)));
+        assert_eq!(nav.view(), Some(one(2, 2)));
+        // Im selben Song geht es zurück an den Anfang.
+        nav.open(2);
+        assert!(nav.go(nav.song(2)));
+        assert_eq!(nav.current(), at(2, 0));
+        assert!(nav.go(nav.song(0)));
+        assert_eq!(nav.current(), at(0, 0));
+        assert_eq!(nav.song(1), None);
+        assert_eq!(nav.song(3), None);
+    }
+
+    #[test]
     fn songs_without_pages_are_skipped() {
         let mut nav = songs(&[0, 1, 0, 2], 0);
         assert_eq!(
-            walk(&mut nav, Navigation::upcoming),
+            walk(&mut nav, Navigation::forward),
             [(1, 0), (3, 0), (3, 1)]
         );
         nav.go(nav.previous_song());
@@ -219,7 +399,9 @@ mod tests {
         for mut nav in [Navigation::default(), Navigation::new(vec![], 0)] {
             nav.open(0);
             assert_eq!(nav.current(), None);
-            assert_eq!(nav.page(), None);
+            assert_eq!(nav.view(), None);
+            assert!(!nav.forward() && !nav.back());
+            assert_eq!(nav.range(), 0..0);
             assert_eq!(nav.upcoming(), None);
             assert_eq!(nav.preceding(), None);
             assert!(nav.order().is_empty());
@@ -233,5 +415,95 @@ mod tests {
         assert_eq!(nav.current(), at(1, 2));
         nav.open(3);
         assert_eq!(nav.current(), at(1, 2));
+    }
+
+    #[test]
+    fn pairs_stay_within_a_song() {
+        // Drei Seiten, eine, zwei.
+        let mut nav = songs(&[3, 1, 2], 0);
+        assert!(nav.set_pairs(true));
+        assert!(!nav.set_pairs(true));
+        let expected = [
+            pair(0, 1),
+            View::Pair(page(0, 2), None),
+            one(1, 0),
+            View::Pair(page(2, 0), Some(page(2, 1))),
+        ];
+        assert_eq!(there_and_back(&mut nav), expected);
+
+        // Quer sind es feste Paare, zurück im Hochformat dieselbe Seite.
+        nav.open(1);
+        assert_eq!((nav.view(), nav.range()), (Some(pair(0, 1)), 0..2));
+        nav.set_pairs(false);
+        assert_eq!((nav.view(), nav.range()), (Some(one(0, 1)), 1..2));
+    }
+
+    #[test]
+    fn wide_pages_are_shown_alone() {
+        let mut nav = songs(&[2, 2], 0);
+        nav.set_pairs(true);
+        assert!(nav.set_wide(0));
+        assert!(!nav.set_wide(0));
+        let last = View::Pair(page(1, 0), Some(page(1, 1)));
+        assert_eq!(there_and_back(&mut nav), [one(0, 0), one(0, 1), last]);
+    }
+
+    #[test]
+    fn half_steps_show_the_next_page_on_top() {
+        // Am Songende geht es ganz weiter.
+        let mut nav = songs(&[3, 1], 0);
+        nav.set_halves(true);
+        let expected = [
+            one(0, 0),
+            halves(1, 0),
+            one(0, 1),
+            halves(2, 1),
+            one(0, 2),
+            one(1, 0),
+        ];
+        assert_eq!(there_and_back(&mut nav), expected);
+
+        // Gemerkt wird die Seite, die unten noch zu sehen ist.
+        nav.forward();
+        assert_eq!((nav.view(), nav.current()), (Some(halves(1, 0)), at(0, 0)));
+        assert_eq!(nav.upcoming_view(), Some(one(0, 1)));
+        // Ein Sprung und das Ausschalten zeigen wieder ganze Seiten.
+        assert!(nav.go(nav.song(0)));
+        assert_eq!(nav.view(), Some(one(0, 0)));
+        nav.forward();
+        nav.set_halves(false);
+        assert_eq!(nav.view(), Some(one(0, 0)));
+    }
+
+    #[test]
+    fn half_steps_turn_the_left_page_first() {
+        let mut nav = songs(&[5], 0);
+        nav.set_halves(true);
+        nav.set_pairs(true);
+        let last = View::Pair(page(0, 4), None);
+        let expected = [pair(0, 1), pair(2, 1), pair(2, 3), pair(4, 3), last];
+        assert_eq!(there_and_back(&mut nav), expected);
+    }
+
+    #[test]
+    fn no_half_step_without_a_visible_change() {
+        let order = |order: &[usize]| {
+            let mut nav = Navigation::new(vec![order.to_vec()], 0);
+            nav.set_halves(true);
+            nav
+        };
+        // Dieselbe Seite noch einmal.
+        let mut nav = order(&[0, 0, 1]);
+        assert_eq!(
+            there_and_back(&mut nav),
+            [one(0, 0), one(0, 0), halves(1, 0), one(0, 1)]
+        );
+        // Links oder rechts bleibt gleich.
+        let mut nav = order(&[0, 1, 0, 2, 3, 2]);
+        nav.set_pairs(true);
+        assert_eq!(
+            there_and_back(&mut nav),
+            [pair(0, 1), pair(0, 2), pair(3, 2)]
+        );
     }
 }

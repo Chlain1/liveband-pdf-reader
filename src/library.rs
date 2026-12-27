@@ -1,7 +1,8 @@
 //! Songs und Setlists in SQLite, die PDFs als Kopien im Datenordner.
 
+use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -10,6 +11,7 @@ use rusqlite::{Connection, Row, params};
 use crate::annotations::{Change, Key, Layer};
 use crate::page_order;
 use crate::renderer;
+use crate::share::Added;
 
 /// Inhalt des Datenordners.
 pub const DATABASE: &str = "library.db";
@@ -20,7 +22,7 @@ pub const TEMPORARY: &str = "backup.tmp";
 const REPLACEMENT: &str = "backup.new";
 
 /// Schritte von einer Version der Datenbank zur nächsten.
-const VERSIONS: [&str; 4] = [
+const VERSIONS: [&str; 5] = [
     "
     CREATE TABLE songs (
         id     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -70,9 +72,47 @@ const VERSIONS: [&str; 4] = [
     ALTER TABLE songs ADD COLUMN page_order TEXT NOT NULL DEFAULT '';
     PRAGMA user_version = 4;
     ",
+    "
+    ALTER TABLE songs ADD COLUMN tonality TEXT NOT NULL DEFAULT '';
+    ALTER TABLE songs ADD COLUMN tempo TEXT NOT NULL DEFAULT '';
+    ALTER TABLE songs ADD COLUMN note TEXT NOT NULL DEFAULT '';
+    ALTER TABLE state ADD COLUMN halves INTEGER NOT NULL DEFAULT 0;
+    PRAGMA user_version = 5;
+    ",
 ];
 
+/// Kennzeichnet Datenbanken, in denen nur eine weitergegebene Setlist steht.
+const SHARED: i64 = 0x4e54_534c;
+
 type Result<T> = std::result::Result<T, String>;
+
+/// Was beim Öffnen des Songs zu sehen ist. Alles darf leer sein.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Info {
+    pub tonality: String,
+    pub tempo: String,
+    pub note: String,
+}
+
+impl Info {
+    /// Tonart und Tempo in der ersten Zeile, die Notiz darunter.
+    pub fn summary(&self) -> String {
+        let is_number = self.tempo.chars().all(|c| c.is_ascii_digit());
+        let tempo = if is_number && !self.tempo.is_empty() {
+            format!("{} BPM", self.tempo)
+        } else {
+            self.tempo.clone()
+        };
+        let filled = |parts: [&str; 2], between: &str| {
+            let parts = parts.into_iter().filter(|part| !part.is_empty());
+            parts.collect::<Vec<_>>().join(between)
+        };
+        filled(
+            [&filled([&self.tonality, &tempo], "  ·  "), &self.note],
+            "\n",
+        )
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Song {
@@ -83,6 +123,7 @@ pub struct Song {
     pub pages: usize,
     /// Seiten in der Reihenfolge, in der sie gespielt werden.
     pub order: Vec<usize>,
+    pub info: Info,
 }
 
 impl Song {
@@ -95,6 +136,11 @@ impl Song {
             artist: row.get("artist")?,
             pages,
             order: page_order::parse(&order, pages).unwrap_or_else(|| page_order::plain(pages)),
+            info: Info {
+                tonality: row.get("tonality")?,
+                tempo: row.get("tempo")?,
+                note: row.get("note")?,
+            },
         })
     }
 
@@ -128,6 +174,8 @@ pub struct State {
     pub dark: bool,
     /// Zeichnen ist gesperrt.
     pub locked: bool,
+    /// Weiter geht es in halben Seiten.
+    pub halves: bool,
     /// `None`, wenn keine Noten offen sind.
     pub place: Option<Place>,
 }
@@ -159,7 +207,7 @@ pub struct Library {
 
 impl Library {
     pub fn open(data: &Path) -> Result<Self> {
-        let folder = data.join(PDFS);
+        let folder = Self::folder_in(data);
         finish_replacing(data).map_err(text)?;
         remove(fs::remove_dir_all(data.join(TEMPORARY))).map_err(text)?;
         fs::create_dir_all(&folder).map_err(text)?;
@@ -183,6 +231,11 @@ impl Library {
         Ok(Self { db, data, folder })
     }
 
+    /// Ordner mit den PDFs in einem Datenordner.
+    pub fn folder_in(data: &Path) -> PathBuf {
+        data.join(PDFS)
+    }
+
     pub fn data(&self) -> &Path {
         &self.data
     }
@@ -191,6 +244,112 @@ impl Library {
     pub fn copy_database(&self, target: &Path) -> Result<()> {
         let target = target.to_str().ok_or("Ungültiger Pfad")?;
         self.execute("VACUUM INTO ?1", [target])
+    }
+
+    /// Schreibt eine neue Datenbank, in der nur diese Setlist mit ihren Songs steht.
+    pub fn copy_setlist(&self, setlist: i64, target: &Path) -> Result<()> {
+        self.copy_database(target)?;
+        let copy = Connection::open(target).map_err(text)?;
+        // Am Ende neu geschrieben, damit von allem anderen nichts übrig bleibt.
+        copy.execute_batch(&format!(
+            "BEGIN;
+             DELETE FROM setlist_entries WHERE setlist_id != {setlist};
+             DELETE FROM setlists WHERE id != {setlist};
+             DELETE FROM annotations WHERE song_id NOT IN (SELECT song_id FROM setlist_entries);
+             DELETE FROM songs WHERE id NOT IN (SELECT song_id FROM setlist_entries);
+             UPDATE state SET dark = 0, locked = 0, halves = 0,
+                 song_id = NULL, entry_id = NULL, page = NULL;
+             PRAGMA application_id = {SHARED};
+             COMMIT;
+             VACUUM;"
+        ))
+        .map_err(text)
+    }
+
+    /// Steht hier nur eine weitergegebene Setlist?
+    pub fn is_shared(&self) -> Result<bool> {
+        self.db
+            .pragma_query_value(None, "application_id", |row| row.get(0))
+            .map(|id: i64| id == SHARED)
+            .map_err(text)
+    }
+
+    /// Übernimmt die Setlist aus einer weitergegebenen Bibliothek. Deren PDFs ziehen
+    /// hierher um. `known` nennt zu Songs von dort die hier schon vorhandenen.
+    pub fn adopt(&mut self, shared: &Self, known: &HashMap<i64, i64>) -> Result<Added> {
+        let mut moved = Vec::new();
+        let result = self.adopt_into(shared, known, &mut moved);
+        if result.is_err() {
+            for pdf in moved {
+                let _ = fs::remove_file(pdf);
+            }
+        }
+        result
+    }
+
+    fn adopt_into(
+        &mut self,
+        shared: &Self,
+        known: &HashMap<i64, i64>,
+        moved: &mut Vec<PathBuf>,
+    ) -> Result<Added> {
+        let setlist = shared.setlists()?.pop().ok_or("Die Setlist fehlt")?;
+        let here: Vec<i64> = self.songs()?.iter().map(|song| song.id).collect();
+        let folder = self.folder.clone();
+        let transaction = self.db.transaction().map_err(text)?;
+        // Kennung dort und hier.
+        let mut ids = HashMap::new();
+        for song in shared.songs()? {
+            if let Some(id) = known.get(&song.id).filter(|id| here.contains(id)) {
+                ids.insert(song.id, *id);
+                continue;
+            }
+            transaction
+                .execute(
+                    "INSERT INTO songs (title, artist, pages, page_order, tonality, tempo, note)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        song.title,
+                        song.artist,
+                        song.pages as i64,
+                        page_order::text(&song.order, song.pages),
+                        song.info.tonality,
+                        song.info.tempo,
+                        song.info.note,
+                    ],
+                )
+                .map_err(text)?;
+            let id = transaction.last_insert_rowid();
+            ids.insert(song.id, id);
+            // Erst die Datei, dann der Eintrag: Kein Eintrag ohne PDF.
+            let pdf = folder.join(format!("{id}.pdf"));
+            fs::rename(shared.path(&song), &pdf).map_err(text)?;
+            moved.push(pdf);
+            for page in 0..song.pages {
+                for (key, mask) in shared.annotations(song.id, page)? {
+                    save_tile(&transaction, id, page, key, &mask)?;
+                }
+            }
+        }
+        transaction
+            .execute("INSERT INTO setlists (name) VALUES (?1)", [&setlist.name])
+            .map_err(text)?;
+        let list = transaction.last_insert_rowid();
+        for (position, entry) in (1_i64..).zip(shared.entries(setlist.id)?) {
+            transaction
+                .execute(
+                    "INSERT INTO setlist_entries (setlist_id, song_id, position)
+                     VALUES (?1, ?2, ?3)",
+                    [list, ids[&entry.song.id], position],
+                )
+                .map_err(text)?;
+        }
+        transaction.commit().map_err(text)?;
+        Ok(Added {
+            setlist: setlist.name,
+            songs: ids.len(),
+            known: ids.len() - moved.len(),
+        })
     }
 
     /// Prüft, ob die Datenbank unbeschädigt ist.
@@ -264,12 +423,22 @@ impl Library {
         transaction.commit().map_err(text)
     }
 
-    /// Speichert Titel, Interpret und Seitenfolge.
+    /// Speichert Titel, Interpret, Seitenfolge und Infos.
     pub fn update_song(&self, song: &Song) -> Result<()> {
         let order = page_order::text(&song.order, song.pages);
         self.execute(
-            "UPDATE songs SET title = ?2, artist = ?3, page_order = ?4 WHERE id = ?1",
-            params![song.id, song.title, song.artist, order],
+            "UPDATE songs SET title = ?2, artist = ?3, page_order = ?4,
+                 tonality = ?5, tempo = ?6, note = ?7
+             WHERE id = ?1",
+            params![
+                song.id,
+                song.title,
+                song.artist,
+                order,
+                song.info.tonality,
+                song.info.tempo,
+                song.info.note,
+            ],
         )
     }
 
@@ -407,6 +576,7 @@ impl Library {
                 Ok(State {
                     dark: row.get("dark")?,
                     locked: row.get("locked")?,
+                    halves: row.get("halves")?,
                     place: song.map(|song| Place {
                         song,
                         entry,
@@ -420,13 +590,15 @@ impl Library {
     pub fn save_state(&self, state: &State) -> Result<()> {
         let place = state.place;
         self.execute(
-            "UPDATE state SET dark = ?1, locked = ?2, song_id = ?3, entry_id = ?4, page = ?5",
+            "UPDATE state SET dark = ?1, locked = ?2, song_id = ?3, entry_id = ?4, page = ?5,
+                 halves = ?6",
             params![
                 state.dark,
                 state.locked,
                 place.map(|place| place.song),
                 place.and_then(|place| place.entry),
                 place.map(|place| place.index as i64),
+                state.halves,
             ],
         )
     }
@@ -455,6 +627,10 @@ impl Library {
     pub fn save_annotations(&mut self, song: i64, page: usize, changes: &[Change]) -> Result<()> {
         let transaction = self.db.transaction().map_err(text)?;
         for Change { key, mask } in changes {
+            if let Some(mask) = mask {
+                save_tile(&transaction, song, page, *key, mask)?;
+                continue;
+            }
             let place = (
                 song,
                 page as i64,
@@ -462,19 +638,13 @@ impl Library {
                 key.x as i64,
                 key.y as i64,
             );
-            match mask {
-                Some(mask) => transaction.execute(
-                    "INSERT OR REPLACE INTO annotations (song_id, page, layer, x, y, mask)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![place.0, place.1, place.2, place.3, place.4, mask],
-                ),
-                None => transaction.execute(
+            transaction
+                .execute(
                     "DELETE FROM annotations
                      WHERE song_id = ?1 AND page = ?2 AND layer = ?3 AND x = ?4 AND y = ?5",
                     place,
-                ),
-            }
-            .map_err(text)?;
+                )
+                .map_err(text)?;
         }
         transaction.commit().map_err(text)
     }
@@ -493,6 +663,23 @@ impl Library {
         let rows = statement.query_map(params, read).map_err(text)?;
         rows.collect::<rusqlite::Result<_>>().map_err(text)
     }
+}
+
+fn save_tile(db: &Connection, song: i64, page: usize, key: Key, mask: &[u8]) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO annotations (song_id, page, layer, x, y, mask)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            song,
+            page as i64,
+            key.layer as i64,
+            key.x as i64,
+            key.y as i64,
+            mask
+        ],
+    )
+    .map(drop)
+    .map_err(text)
 }
 
 /// Kennung des Songs, dessen PDF in `folder` genau denselben Inhalt hat. Darf im
@@ -526,10 +713,22 @@ fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
+/// Poppler öffnet auch andere Dateien, sobald irgendwo darin ein PDF steckt, etwa
+/// eine weitergegebene Setlist. Die Kennung muss deshalb am Anfang stehen, davor
+/// sind höchstens ein paar fremde Bytes üblich.
+fn starts_like_a_pdf(path: &Path) -> io::Result<bool> {
+    let mut start = Vec::new();
+    fs::File::open(path)?.take(1024).read_to_end(&mut start)?;
+    Ok(start.windows(5).any(|bytes| bytes == b"%PDF-"))
+}
+
 /// Prüft und kopiert ein PDF nach `folder`. Darf im Hintergrund laufen.
 pub fn prepare_import(source: &Path, folder: &Path) -> Result<Import> {
     static NUMBER: AtomicU32 = AtomicU32::new(0);
 
+    if !starts_like_a_pdf(source).map_err(text)? {
+        return Err("Die Datei ist kein PDF".into());
+    }
     let pages = renderer::page_count(source)?;
     let title = source
         .file_stem()
@@ -647,6 +846,8 @@ pub mod tests {
             song.title = "Neu".into();
             song.artist = "Band".into();
             song.order = vec![0, 1, 0, 2];
+            assert_eq!(song.info, Info::default());
+            song.info.tempo = "120".into();
             library.update_song(&song).unwrap();
         }
         assert_eq!(fs::read(&source).unwrap(), original);
@@ -664,6 +865,7 @@ pub mod tests {
             ("Neu", "Band", 3)
         );
         assert_eq!(songs[0].order, [0, 1, 0, 2]);
+        assert_eq!(songs[0].info.tempo, "120");
         assert_eq!(fs::read(library.path(&songs[0])).unwrap(), original);
         assert_eq!(fs::read_dir(library.folder()).unwrap().count(), 1);
     }
@@ -675,7 +877,13 @@ pub mod tests {
         let source = folder.0.join("kein.pdf");
         fs::write(&source, "Text").unwrap();
         assert!(prepare_import(&source, library.folder()).is_err());
+        // Ein Archiv mit einem PDF darin ist auch keins, ein paar Bytes davor schon.
+        let pdf = fs::read(folder.pdf("echt.pdf", 1)).unwrap();
+        fs::write(&source, [&[0; 2048], pdf.as_slice()].concat()).unwrap();
+        assert!(prepare_import(&source, library.folder()).is_err());
         assert_eq!(fs::read_dir(library.folder()).unwrap().count(), 0);
+        fs::write(&source, [b"\n\n", pdf.as_slice()].concat()).unwrap();
+        assert!(prepare_import(&source, library.folder()).is_ok());
     }
 
     #[test]
@@ -877,6 +1085,7 @@ pub mod tests {
         let mut state = State {
             dark: true,
             locked: false,
+            halves: true,
             place: Some(Place {
                 song: 7,
                 entry: Some(3),
@@ -964,6 +1173,24 @@ pub mod tests {
     }
 
     #[test]
+    fn info_shows_only_what_is_filled_in() {
+        let summary = |tonality: &str, tempo: &str, note: &str| {
+            let [tonality, tempo, note] = [tonality, tempo, note].map(str::to_owned);
+            Info {
+                tonality,
+                tempo,
+                note,
+            }
+            .summary()
+        };
+        assert_eq!(summary("", "", ""), "");
+        assert_eq!(summary("Am", "120", "Kapo 2"), "Am  ·  120 BPM\nKapo 2");
+        assert_eq!(summary("Am", "", "Kapo 2"), "Am\nKapo 2");
+        assert_eq!(summary("", "langsam", ""), "langsam");
+        assert_eq!(summary("", "", "Kapo 2"), "Kapo 2");
+    }
+
+    #[test]
     fn search_ignores_case_and_word_order() {
         let song = Song {
             id: 1,
@@ -971,6 +1198,7 @@ pub mod tests {
             artist: "Die Band".into(),
             pages: 1,
             order: vec![0],
+            info: Info::default(),
         };
         assert!(song.matches(""));
         assert!(song.matches("über"));

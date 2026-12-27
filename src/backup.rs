@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::library::{DATABASE, Library, TEMPORARY, text};
+use crate::library::{DATABASE, Library, Song, TEMPORARY, text};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -17,21 +17,22 @@ type Result<T> = std::result::Result<T, String>;
 /// Backup an dieser Stelle bleibt stehen, bis das neue fertig ist.
 pub fn save(data: &Path, target: &Path) -> Result<()> {
     let library = Library::open(data)?;
-    let songs = library.songs()?;
+    let folder = Temporary::new(data)?;
+    library.copy_database(&folder.0.join(DATABASE))?;
+    pack(&library, &library.songs()?, &folder, target)
+}
+
+/// Packt die Datenbank aus `folder` und die PDFs der Songs in die Datei `target`.
+pub fn pack(library: &Library, songs: &[Song], folder: &Temporary, target: &Path) -> Result<()> {
     if let Some(song) = songs.iter().find(|song| !library.path(song).is_file()) {
         return Err(format!(
             "Das PDF zu „{}“ fehlt. Lösche den Song oder importiere ihn neu.",
             song.title
         ));
     }
-    let folder = Temporary::new(data)?;
-    library.copy_database(&folder.0.join(DATABASE))?;
-
-    let mut unfinished = OsString::from(target);
-    unfinished.push(".part");
-    let unfinished = PathBuf::from(unfinished);
-    let write = || {
-        let file = File::create(&unfinished).map_err(text)?;
+    let data = library.data();
+    write_file(target, |unfinished| {
+        let file = File::create(unfinished).map_err(text)?;
         let mut tar = Command::new("tar");
         // Über die Ausgabe, weil `tar` Namen mit Doppelpunkt für Rechner hält.
         tar.stdout(file.try_clone().map_err(text)?)
@@ -40,17 +41,29 @@ pub fn save(data: &Path, target: &Path) -> Result<()> {
             .arg(DATABASE)
             .arg("--directory")
             .arg(data);
-        for song in &songs {
+        for song in songs {
             tar.arg(library.path(song).strip_prefix(data).map_err(text)?);
         }
-        run(&mut tar)?;
-        // Damit ein USB-Stick gleich danach abgezogen werden kann.
-        file.sync_all().map_err(text)?;
-        fs::rename(&unfinished, target).map_err(text)
-    };
-    write().inspect_err(|_| {
-        let _ = fs::remove_file(&unfinished);
+        run(&mut tar)
     })
+}
+
+/// Schreibt mit `write` erst daneben. Eine alte Datei bleibt stehen, bis die neue
+/// fertig ist, und nach einem Fehler bleibt nichts zurück.
+pub fn write_file(target: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let mut unfinished = OsString::from(target);
+    unfinished.push(".part");
+    let unfinished = PathBuf::from(unfinished);
+    let finish = || {
+        // Damit ein USB-Stick gleich danach abgezogen werden kann.
+        File::open(&unfinished)?.sync_all()?;
+        fs::rename(&unfinished, target)
+    };
+    write(&unfinished)
+        .and_then(|()| finish().map_err(text))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&unfinished);
+        })
 }
 
 /// Entpacktes und geprüftes Backup, das die Bibliothek ersetzen kann.
@@ -69,17 +82,32 @@ impl Backup {
 
 /// Entpackt ein Backup neben der Bibliothek, ohne sie zu ändern.
 pub fn read(data: &Path, source: &Path) -> Result<Backup> {
+    let (folder, library) = unpack(data, source)?;
+    if library.is_shared()? {
+        return Err(
+            "Das ist nur eine einzelne Setlist. Füge sie über „Setlist aus Datei“ hinzu.".into(),
+        );
+    }
+    Ok(Backup {
+        folder,
+        songs: library.songs()?.len(),
+        setlists: library.setlists()?.len(),
+    })
+}
+
+/// Entpackt und prüft, was `pack` geschrieben hat.
+pub fn unpack(data: &Path, source: &Path) -> Result<(Temporary, Library)> {
     let folder = Temporary::new(data)?;
     let file = File::open(source).map_err(text)?;
     run(Command::new("tar")
         .stdin(file)
         .args(["--extract", "--file=-", "--directory"])
         .arg(&folder.0))
-    .map_err(|message| format!("Die Datei ist kein vollständiges Backup ({message})"))?;
+    .map_err(|message| format!("Die Datei ist nicht vollständig ({message})"))?;
 
     let is_file = |path: &Path| fs::symlink_metadata(path).is_ok_and(|entry| entry.is_file());
     if !is_file(&folder.0.join(DATABASE)) {
-        return Err("Die Datei ist kein Backup dieser App".into());
+        return Err("Die Datei stammt nicht aus dieser App".into());
     }
     let library = Library::open(&folder.0)?;
     library.check()?;
@@ -87,28 +115,27 @@ pub fn read(data: &Path, source: &Path) -> Result<Backup> {
     for song in &songs {
         let pdf = library.path(song);
         if !is_file(&pdf) {
-            return Err(format!("Im Backup fehlt das PDF zu „{}“", song.title));
+            return Err(format!("In der Datei fehlt das PDF zu „{}“", song.title));
         }
         File::open(pdf)
             .and_then(|pdf| pdf.sync_all())
             .map_err(text)?;
     }
-    let setlists = library.setlists()?.len();
-    if songs.is_empty() && setlists == 0 {
-        return Err("Das Backup ist leer".into());
+    if songs.is_empty() && library.setlists()?.is_empty() {
+        return Err("Die Datei ist leer".into());
     }
-    Ok(Backup {
-        folder,
-        songs: songs.len(),
-        setlists,
-    })
+    Ok((folder, library))
 }
 
 /// Ordner neben der Bibliothek, der am Ende verschwindet.
-struct Temporary(PathBuf);
+pub struct Temporary(PathBuf);
 
 impl Temporary {
-    fn new(data: &Path) -> Result<Self> {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub fn new(data: &Path) -> Result<Self> {
         let folder = data.join(TEMPORARY);
         if folder.exists() {
             fs::remove_dir_all(&folder).map_err(text)?;
@@ -145,7 +172,7 @@ mod tests {
     use super::*;
     use crate::annotations::{Change, Key, Layer};
     use crate::library::tests::{Folder, with_songs};
-    use crate::library::{Place, Song, State};
+    use crate::library::{Info, Place, State};
 
     /// Zwei Songs, eine Setlist und eine Anmerkung.
     fn filled(folder: &Folder) -> Library {
@@ -154,6 +181,10 @@ mod tests {
         let song = Song {
             artist: "Band".into(),
             order: vec![0, 0],
+            info: Info {
+                note: "Kapo 2".into(),
+                ..Info::default()
+            },
             ..songs[1].clone()
         };
         library.update_song(&song).unwrap();
@@ -201,6 +232,7 @@ mod tests {
         let state = State {
             dark: true,
             locked: true,
+            halves: true,
             place: Some(Place {
                 song: 1,
                 entry: None,
@@ -264,7 +296,7 @@ mod tests {
         File::create(empty.join(DATABASE)).unwrap();
         library.copy_database(&bare.join(DATABASE)).unwrap();
         for (from, name, reason) in [
-            (&folder.0, "A.pdf", "kein Backup"),
+            (&folder.0, "A.pdf", "nicht aus dieser App"),
             (&empty, DATABASE, "leer"),
             (&bare, DATABASE, "fehlt das PDF zu „A“"),
         ] {

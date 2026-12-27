@@ -1,28 +1,36 @@
-//! Widget, das eine Notenseite so groß wie möglich zeigt und beschreiben lässt.
+//! Widget, das ein oder zwei Notenseiten so groß wie möglich zeigt und beschreiben
+//! lässt.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
 use gtk::{gdk, glib, glib::translate::IntoGlib, graphene, prelude::*, subclass::prelude::*};
 
-use crate::annotations::{Area, Change, Key, Pixels, Sheet, Tool, resolution, written};
+use crate::annotations::{Area, Edit, Key, Pixels, Sheet, Sheets, Tool, resolution, written};
 use crate::contact::{self, Contact};
+use crate::layout::{self, Placed, Slot, Spot, Unzoomed};
 use crate::library::Library;
-use crate::navigation::{Navigation, Position, Step};
+use crate::navigation::{Navigation, Position, View};
 use crate::page_cache::PageCache;
 use crate::renderer::{Event, PageImage, PageKey, Renderer, Viewport};
+use crate::stamps::{Print, Stamp};
 use crate::zoom::{Placement, Zoom};
 
 /// Kantenlänge der Stücke, in denen die Seite angezeigt wird. Beim Schreiben
 /// ändern sich nur wenige davon.
 const CUT: usize = 256;
 
+/// Linie zwischen oberer und unterer Hälfte, auf hellem und dunklem Grund zu sehen.
+const BORDER: gdk::RGBA = gdk::RGBA::new(0.21, 0.52, 0.89, 1.0);
+
 /// Meldungen an das Fenster.
 pub enum Notice {
     PageChanged,
+    /// Dieselbe Stelle, aber es sind mehr oder weniger Seiten zu sehen.
+    ViewChanged,
     /// Es gibt mehr oder weniger rückgängig zu machen.
     UndoChanged,
     Failed(String),
@@ -33,12 +41,6 @@ pub struct Source {
     pub path: PathBuf,
     /// Kennung in der Bibliothek. Nur dort lassen sich Anmerkungen speichern.
     pub id: Option<i64>,
-}
-
-/// Anmerkungen der sichtbaren Seite.
-struct Ink {
-    song: i64,
-    sheet: Sheet,
 }
 
 /// Gerenderte Seite oder ein Ausschnitt davon, zerlegt in Stücke.
@@ -93,7 +95,7 @@ impl Picture {
             .retain(|(x, y), _| !(columns.contains(x) && rows.contains(y)));
     }
 
-    fn texture(&mut self, x: usize, y: usize, area: Area, ink: Option<&Ink>) -> &gdk::Texture {
+    fn texture(&mut self, x: usize, y: usize, area: Area, sheet: Option<&Sheet>) -> &gdk::Texture {
         let step = self.step();
         self.cuts.entry((x, y)).or_insert_with(|| {
             let image = &self.image;
@@ -105,7 +107,7 @@ impl Picture {
                 step,
                 dark: image.dark,
             };
-            match ink.and_then(|ink| ink.sheet.compose(&pixels, area)) {
+            match sheet.and_then(|sheet| sheet.compose(&pixels, area)) {
                 Some(pixels) => texture(&glib::Bytes::from_owned(pixels), width, height, width * 4),
                 None => {
                     let start = area.top * image.stride + area.left * 4;
@@ -132,87 +134,25 @@ impl Picture {
     }
 }
 
-/// Rechteck auf der Anzeigefläche in Gerätepixeln.
-#[derive(Clone, Copy)]
-struct Spot {
-    left: f64,
-    top: f64,
-    right: f64,
-    bottom: f64,
-}
-
-impl Spot {
-    fn contains(self, other: Self) -> bool {
-        self.left <= other.left
-            && self.top <= other.top
-            && self.right >= other.right
-            && self.bottom >= other.bottom
-    }
-
-    fn is_visible(self, viewport: Viewport) -> bool {
-        self.right > 0.0
-            && self.bottom > 0.0
-            && self.left < f64::from(viewport.width)
-            && self.top < f64::from(viewport.height)
-    }
-}
-
-/// Was gerade zu sehen ist.
-struct Shown {
-    position: Position,
+/// Eine sichtbare Seite an ihrem Platz.
+struct Pane {
+    slot: Slot,
     /// Die Seite ohne ihre weißen Ränder. Vergrößert ist sie unscharf.
     page: Picture,
     /// Der vergrößerte Ausschnitt in voller Schärfe.
     detail: Option<(PageKey, Picture)>,
-    zoom: Zoom,
-    /// Lage beim Anfassen, solange Finger die Seite bewegen.
-    grabbed: Option<Placement>,
-    ink: Option<Ink>,
 }
 
-impl Shown {
-    fn placement(&self, viewport: Viewport) -> Placement {
+impl Pane {
+    fn unzoomed(&self) -> Unzoomed {
+        let place = resting(&self.page.image, &self.slot);
         let image = &self.page.image;
-        let (width, height) = (f64::from(image.width), f64::from(image.height));
-        let (max_width, max_height) = (f64::from(viewport.width), f64::from(viewport.height));
-        // Nur Seiten in alter Größe werden bis zum Neurendern skaliert.
-        let exact = width == max_width || height == max_height;
-        let fit = (max_width / width).min(max_height / height);
-        let fit = if exact && fit >= 1.0 { 1.0 } else { fit };
-        if self.zoom.is_active() {
-            // Vergrößert lässt sich die ganze Seite verschieben, auch zum Rand.
-            let scale = image.scale * fit;
-            let size = (image.size.0 * scale, image.size.1 * scale);
-            let place = self.zoom.placement(size, viewport);
-            return Placement {
-                fit: place.fit * fit,
-                ..place
-            };
+        let scale = image.scale * place.fit;
+        Unzoomed {
+            place,
+            size: (image.size.0 * scale, image.size.1 * scale),
+            clip: self.slot.clip,
         }
-        let start = |space: f64, length: f64, origin: usize| {
-            ((space - length * fit) / 2.0).floor() - origin as f64 * fit
-        };
-        Placement {
-            left: start(max_width, width, image.origin.0),
-            top: start(max_height, height, image.origin.1),
-            fit,
-        }
-    }
-
-    /// Bestellung für den scharfen Ausschnitt, wenn einer nötig ist.
-    fn wanted_detail(&self, viewport: Viewport, dark: bool) -> Option<PageKey> {
-        if self.grabbed.is_some() {
-            return None;
-        }
-        let image = &self.page.image;
-        let size = (image.size.0 * image.scale, image.size.1 * image.scale);
-        Some(PageKey {
-            position: self.position,
-            viewport,
-            crop: Some(self.zoom.crop(size, viewport)?),
-            written: image.written,
-            dark,
-        })
     }
 
     fn forget(&mut self, area: Area) {
@@ -223,8 +163,11 @@ impl Shown {
     }
 
     /// Ruft `draw` für jedes sichtbare Stück auf, von unten nach oben.
-    fn draw(&mut self, viewport: Viewport, mut draw: impl FnMut(&gdk::Texture, Spot)) {
-        let place = self.placement(viewport);
+    fn draw(&mut self, placed: &Placed, sheet: Option<&Sheet>, draw: &mut impl FnMut(Draw)) {
+        let Some(seen) = placed.seen else {
+            return;
+        };
+        let place = placed.place;
         let scale = self.page.image.scale * place.fit;
         let covered = self
             .detail
@@ -245,11 +188,146 @@ impl Shown {
                         bottom: ((y + 1) * CUT).min(height),
                     };
                     let spot = picture.spot(area, place, scale);
-                    if spot.is_visible(viewport) && !covered.is_some_and(|c| c.contains(spot)) {
-                        draw(picture.texture(x, y, area, self.ink.as_ref()), spot);
+                    let Some(visible) = spot.intersection(seen) else {
+                        continue;
+                    };
+                    if !covered.is_some_and(|covered| covered.contains(visible)) {
+                        draw(Draw::Piece(picture.texture(x, y, area, sheet), spot));
                     }
                 }
             }
+        }
+    }
+}
+
+/// Lage der ganzen Seite an ihrem Platz ohne Zoom.
+fn resting(image: &PageImage, slot: &Slot) -> Placement {
+    let (width, height) = (f64::from(image.width), f64::from(image.height));
+    let space = slot.viewport;
+    let (max_width, max_height) = (f64::from(space.width), f64::from(space.height));
+    // Nur Seiten in alter Größe werden bis zum Neurendern skaliert.
+    let exact = width == max_width || height == max_height;
+    let fit = (max_width / width).min(max_height / height);
+    let fit = if exact && fit >= 1.0 { 1.0 } else { fit };
+    let start = |space: f64, length: f64, origin: usize| {
+        ((space - length * fit) / 2.0).floor() - origin as f64 * fit
+    };
+    Placement {
+        left: f64::from(slot.left) + start(max_width, width, image.origin.0),
+        top: start(max_height, height, image.origin.1),
+        fit,
+    }
+}
+
+/// Zeile der Anzeigefläche, an der sich obere und untere Hälfte treffen.
+fn calm_cut(pages: [&PageImage; 2], slot: &Slot) -> f64 {
+    let height = slot.viewport.height.max(0) as usize;
+    let rows = height * 2 / 5..height * 3 / 5;
+    let ink = |image: &PageImage, y: usize| -> u32 {
+        let place = resting(image, slot);
+        let row = (y as f64 - place.top) / place.fit - image.origin.1 as f64;
+        if row < 0.0 || row >= f64::from(image.height) {
+            return 0;
+        }
+        let row = &image.data[row as usize * image.stride..][..image.width as usize * 4];
+        let is_ink = |green: u8| if image.dark { green > 64 } else { green < 191 };
+        // Jedes zweite Pixel genügt.
+        row.iter()
+            .skip(1)
+            .step_by(8)
+            .filter(|green| is_ink(**green))
+            .count() as u32
+    };
+    // Unten wird gerade gespielt, dort zählt eine zerschnittene Zeile mehr.
+    let [top, bottom] = pages;
+    let both: Vec<u32> = rows
+        .clone()
+        .map(|y| ink(top, y) + 4 * ink(bottom, y))
+        .collect();
+    (rows.start + layout::calm_row(&both)) as f64
+}
+
+/// Was zu zeichnen ist, in Gerätepixeln.
+enum Draw<'a> {
+    /// Alles bis zu `Unclip` ist nur hier zu sehen.
+    Clip(Spot),
+    Unclip,
+    Piece(&'a gdk::Texture, Spot),
+    /// Grenze zwischen oberer und unterer Hälfte.
+    Line(Spot),
+}
+
+/// Was gerade zu sehen ist.
+struct Shown {
+    view: View,
+    /// Eine Seite oder zwei desselben Songs.
+    panes: Vec<Pane>,
+    zoom: Zoom,
+    /// Lage beim Anfassen, solange Finger die Seiten bewegen.
+    grabbed: Option<Placement>,
+    /// Kennung des Songs. Nur aus der Bibliothek lassen sich Songs beschriften.
+    song: Option<i64>,
+    sheets: Sheets,
+    /// Die Seite, auf der der Stift gerade schreibt.
+    writing: Option<usize>,
+}
+
+impl Shown {
+    fn arrange(&self, viewport: Viewport) -> (Placement, Vec<Placed>) {
+        let pages: Vec<_> = self.panes.iter().map(Pane::unzoomed).collect();
+        layout::arrange(&pages, self.zoom, viewport)
+    }
+
+    /// Bestellungen für scharfe Ausschnitte, je Seite eine, wenn sie nötig ist.
+    fn wanted_details(&self, viewport: Viewport, dark: bool) -> Vec<Option<PageKey>> {
+        if self.grabbed.is_some() || !self.zoom.is_active() {
+            return self.panes.iter().map(|_| None).collect();
+        }
+        let (_, placed) = self.arrange(viewport);
+        let key = |(pane, placed): (&Pane, &Placed)| {
+            let image = &pane.page.image;
+            let scale = image.scale * placed.place.fit;
+            let size = (image.size.0 * scale, image.size.1 * scale);
+            Some(PageKey {
+                position: pane.slot.position,
+                viewport: pane.slot.viewport,
+                crop: Some(layout::crop(placed, size, self.zoom)?),
+                written: image.written,
+                dark,
+            })
+        };
+        self.panes.iter().zip(&placed).map(key).collect()
+    }
+
+    /// Verwirft Bilder einer Seite, auf denen sich Anmerkungen geändert haben.
+    fn forget(&mut self, page: usize, area: Area) {
+        for pane in &mut self.panes {
+            if pane.slot.position.page == page {
+                pane.forget(area);
+            }
+        }
+    }
+
+    fn draw(&mut self, viewport: Viewport, mut draw: impl FnMut(Draw)) {
+        let (_, placed) = self.arrange(viewport);
+        let is_split = self.panes.len() > 1;
+        for (pane, placed) in self.panes.iter_mut().zip(&placed) {
+            let sheet = self.sheets.get(pane.slot.position.page);
+            if let Some(seen) = placed.seen.filter(|_| is_split) {
+                draw(Draw::Clip(seen));
+                pane.draw(placed, sheet, &mut draw);
+                draw(Draw::Unclip);
+            } else {
+                pane.draw(placed, sheet, &mut draw);
+            }
+        }
+        if let (View::Halves { .. }, [_, bottom]) = (self.view, &placed[..]) {
+            draw(Draw::Line(Spot {
+                left: 0.0,
+                top: bottom.clip.top - 1.0,
+                right: f64::from(viewport.width),
+                bottom: bottom.clip.top + 1.0,
+            }));
         }
     }
 }
@@ -264,7 +342,9 @@ pub struct Inner {
     generation: Cell<u64>,
     navigation: RefCell<Navigation>,
     cache: RefCell<PageCache<Rc<PageImage>>>,
-    /// Bleibt stehen, bis die neue Seite fertig ist.
+    /// Seiten, die sich zuletzt nicht rendern ließen.
+    failed: RefCell<HashSet<Position>>,
+    /// Bleibt stehen, bis die neuen Seiten fertig sind.
     shown: RefCell<Option<Shown>>,
     library: RefCell<Option<Rc<RefCell<Library>>>>,
     /// Beschriftete Fläche der gewünschten Seiten. Gilt, bis sie neu aufgeschlagen
@@ -274,12 +354,16 @@ pub struct Inner {
     ids: RefCell<Vec<Option<i64>>>,
     /// Setzt die Werkzeugleiste.
     tool: Cell<Option<Tool>>,
+    /// Was `Tool::Stamp` aufstempelt, in der passenden Größe.
+    print: RefCell<Option<Print>>,
     /// Der Stift, solange er als aufgesetzt gemeldet ist.
     pen: Cell<Option<(Tool, Contact)>>,
     /// Der Stift zeichnet nicht.
     locked: Cell<bool>,
     /// Helle Noten auf schwarzem Grund.
     dark: Cell<bool>,
+    /// Weiter geht es in halben Schritten.
+    halves: Cell<bool>,
     viewport: Cell<Viewport>,
     listener: RefCell<Option<Listener>>,
     log: Cell<bool>,
@@ -321,24 +405,27 @@ impl WidgetImpl for Inner {
         // In Gerätepixeln rechnen, damit die Seite 1:1 und scharf erscheint.
         let device_scale = self.obj().device_scale();
         let logical = |value: f64| (value / device_scale) as f32;
-        if shown.page.image.dark {
+        if shown.panes.iter().any(|pane| pane.page.image.dark) {
             // Sonst leuchten die Ränder neben der Seite heller als sie selbst.
             let (width, height) = (self.obj().width(), self.obj().height());
             let all = graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
             snapshot.append_color(&gdk::RGBA::BLACK, &all);
         }
+        let rect = |spot: Spot| {
+            graphene::Rect::new(
+                logical(spot.left),
+                logical(spot.top),
+                logical(spot.right - spot.left),
+                logical(spot.bottom - spot.top),
+            )
+        };
         // Nicht `append_scaled_texture`: Das rechnet bei 125 % und 150 % erst auf
         // logische Pixel herunter, und Notenlinien werden ungleichmäßig.
-        shown.draw(self.viewport.get(), |texture, spot| {
-            snapshot.append_texture(
-                texture,
-                &graphene::Rect::new(
-                    logical(spot.left),
-                    logical(spot.top),
-                    logical(spot.right - spot.left),
-                    logical(spot.bottom - spot.top),
-                ),
-            );
+        shown.draw(self.viewport.get(), |part| match part {
+            Draw::Clip(spot) => snapshot.push_clip(&rect(spot)),
+            Draw::Unclip => snapshot.pop(),
+            Draw::Piece(texture, spot) => snapshot.append_texture(texture, &rect(spot)),
+            Draw::Line(spot) => snapshot.append_color(&BORDER, &rect(spot)),
         });
     }
 }
@@ -428,15 +515,65 @@ impl ScoreView {
         let step = contact.step(pressure);
         self.imp().pen.set(Some((tool, contact)));
         match step {
-            contact::Step::Begin => {
-                self.on_sheet(x, y, |sheet, x, y| sheet.pen_down(tool, x, y, pressure));
-            }
+            contact::Step::Begin => self.begin_stroke(tool, x, y, pressure),
             contact::Step::Continue => {
-                self.on_sheet(x, y, |sheet, x, y| sheet.pen_move(x, y, pressure))
+                if self.is_under_pen(x, y) {
+                    self.on_sheet(x, y, |sheet, x, y| match tool {
+                        Tool::Stamp(..) => self.stamp(sheet, tool, x, y),
+                        _ => sheet.pen_move(x, y, pressure),
+                    });
+                } else {
+                    // Auf der anderen Seite geht es neu los.
+                    if let Tool::Stamp(..) = tool {
+                        self.cancel_stroke();
+                    }
+                    self.finish_stroke();
+                    self.begin_stroke(tool, x, y, pressure);
+                }
             }
-            contact::Step::End => self.finish_stroke(),
+            contact::Step::End => {
+                self.finish_stroke();
+                if let Tool::Stamp(..) = tool {
+                    // Je Aufsetzen nur einmal, auch wenn der Druck schwankt.
+                    self.imp().pen.set(None);
+                }
+            }
             contact::Step::Skip => {}
         }
+    }
+
+    fn begin_stroke(&self, tool: Tool, x: f64, y: f64, pressure: f64) {
+        if let Some(shown) = self.imp().shown.borrow_mut().as_mut() {
+            shown.writing = self.pane_at(shown, x, y);
+        }
+        self.on_sheet(x, y, |sheet, x, y| match tool {
+            Tool::Stamp(..) => self.stamp(sheet, tool, x, y),
+            _ => sheet.pen_down(tool, x, y, pressure),
+        });
+    }
+
+    fn stamp(&self, sheet: &mut Sheet, tool: Tool, x: f64, y: f64) -> Option<Area> {
+        let Tool::Stamp(layer, _) = tool else {
+            return None;
+        };
+        sheet.stamp(layer, self.imp().print.borrow().as_ref()?, x, y)
+    }
+
+    /// Welche der sichtbaren Seiten an dieser Stelle liegt.
+    fn pane_at(&self, shown: &Shown, x: f64, y: f64) -> Option<usize> {
+        let scale = self.device_scale();
+        let (_, placed) = shown.arrange(self.imp().viewport.get());
+        placed
+            .iter()
+            .position(|placed| placed.clip.has(x * scale, y * scale))
+    }
+
+    /// Ist der Stift noch auf der Seite, auf der er angefangen hat?
+    fn is_under_pen(&self, x: f64, y: f64) -> bool {
+        let shown = self.imp().shown.borrow();
+        shown
+            .as_ref()
+            .is_none_or(|shown| self.pane_at(shown, x, y) == shown.writing)
     }
 
     /// Hier werden Anmerkungen gelesen und gespeichert.
@@ -446,6 +583,20 @@ impl ScoreView {
 
     pub fn set_tool(&self, tool: Tool) {
         self.imp().tool.set(Some(tool));
+    }
+
+    /// Legt fest, was `Tool::Stamp` aufstempelt. `size` ist die Schriftgröße in
+    /// Maskenpixeln.
+    pub fn set_stamp(&self, stamp: &Stamp, size: f64) {
+        self.finish_stroke();
+        match stamp.print(size) {
+            Ok(print) => {
+                self.imp().print.replace(Some(print));
+            }
+            Err(message) => self.emit(Notice::Failed(format!(
+                "Stempel lässt sich nicht zeichnen: {message}"
+            ))),
+        }
     }
 
     /// Gesperrt zeichnet und radiert der Stift nicht.
@@ -460,16 +611,22 @@ impl ScoreView {
         self.refresh();
     }
 
+    /// Mit halben Schritten zeigt „weiter“ erst oben die nächste Seite.
+    pub fn set_halves(&self, halves: bool) {
+        self.imp().halves.set(halves);
+        self.imp().navigation.borrow_mut().set_halves(halves);
+        self.refresh();
+    }
+
     pub fn can_undo(&self) -> bool {
         let shown = self.imp().shown.borrow();
-        let ink = shown.as_ref().and_then(|shown| shown.ink.as_ref());
-        ink.is_some_and(|ink| ink.sheet.can_undo())
+        shown.as_ref().is_some_and(|shown| shown.sheets.can_undo())
     }
 
     pub fn undo(&self) {
         self.finish_stroke();
-        match self.change_sheet(Sheet::undo) {
-            Some(Ok(changes)) => self.save(&changes),
+        match self.change_sheets(Sheets::undo) {
+            Some(Ok(edit)) => self.save(&edit),
             Some(Err(message)) => self.emit(Notice::Failed(message)),
             None => {}
         }
@@ -483,15 +640,23 @@ impl ScoreView {
         let Some(shown) = shown.as_mut() else {
             return;
         };
-        let place = shown.placement(viewport);
-        let step = shown.page.step() / place.fit;
-        let Some(ink) = &mut shown.ink else {
+        let (_, placed) = shown.arrange(viewport);
+        let Some((pane, placed)) = shown
+            .writing
+            .and_then(|index| Some((shown.panes.get(index)?, placed.get(index)?)))
+        else {
+            return;
+        };
+        let place = placed.place;
+        let step = pane.page.step() / place.fit;
+        let page = pane.slot.position.page;
+        let Some(sheet) = shown.sheets.get_mut(page) else {
             return;
         };
         let x = (x * device_scale - place.left) * step;
         let y = (y * device_scale - place.top) * step;
-        if let Some(area) = change(&mut ink.sheet, x, y) {
-            shown.forget(area);
+        if let Some(area) = change(sheet, x, y) {
+            shown.forget(page, area);
             self.queue_draw();
         }
     }
@@ -505,7 +670,7 @@ impl ScoreView {
     pub fn grab_page(&self) {
         let viewport = self.imp().viewport.get();
         if let Some(shown) = self.imp().shown.borrow_mut().as_mut() {
-            shown.grabbed = Some(shown.placement(viewport));
+            shown.grabbed = Some(shown.arrange(viewport).0);
         }
     }
 
@@ -548,10 +713,13 @@ impl ScoreView {
             let was_zoomed = shown.zoom.is_active();
             shown.zoom = shown.zoom.settled();
             if !shown.zoom.is_active() {
-                shown.detail = None;
-                if was_zoomed {
-                    // Vergrößert lässt sich auch der Rand beschriften.
-                    self.imp().written.borrow_mut().remove(&shown.position);
+                for pane in &mut shown.panes {
+                    pane.detail = None;
+                    if was_zoomed {
+                        // Vergrößert lässt sich auch der Rand beschriften.
+                        let mut written = self.imp().written.borrow_mut();
+                        written.remove(&pane.slot.position);
+                    }
                 }
             }
         }
@@ -561,30 +729,49 @@ impl ScoreView {
 
     /// Beendet den laufenden Strich und speichert ihn.
     fn finish_stroke(&self) {
-        if let Some(Ok(changes)) = self.change_sheet(|sheet| Ok(sheet.pen_up())) {
-            self.save(&changes);
+        if let Some(Ok(edit)) = self.change_sheets(|sheets| sheets.pen_up().map(Ok)) {
+            self.save(&edit);
+        }
+    }
+
+    /// Verwirft den laufenden Stempel.
+    fn cancel_stroke(&self) {
+        let mut shown = self.imp().shown.borrow_mut();
+        let Some(shown) = shown.as_mut() else {
+            return;
+        };
+        let page = shown
+            .writing
+            .and_then(|index| shown.panes.get(index))
+            .map(|pane| pane.slot.position.page);
+        if let Some(page) = page
+            && let Some(area) = shown.sheets.get_mut(page).and_then(Sheet::cancel)
+        {
+            shown.forget(page, area);
+            self.queue_draw();
         }
     }
 
     /// Ändert die sichtbaren Anmerkungen und liefert, was zu speichern ist.
-    fn change_sheet(
+    fn change_sheets(
         &self,
-        change: impl FnOnce(&mut Sheet) -> Result<(Option<Area>, Vec<Change>), String>,
-    ) -> Option<Result<Vec<Change>, String>> {
+        change: impl FnOnce(&mut Sheets) -> Option<Result<Edit, String>>,
+    ) -> Option<Result<Edit, String>> {
         let mut shown = self.imp().shown.borrow_mut();
         let shown = shown.as_mut()?;
-        let result = change(&mut shown.ink.as_mut()?.sheet);
-        Some(result.map(|(area, changes)| {
-            if let Some(area) = area {
-                shown.forget(area);
-                self.queue_draw();
-            }
-            changes
-        }))
+        shown.writing = None;
+        let result = change(&mut shown.sheets)?;
+        if let Ok(edit) = &result
+            && let Some(area) = edit.area
+        {
+            shown.forget(edit.page, area);
+            self.queue_draw();
+        }
+        Some(result)
     }
 
-    fn save(&self, changes: &[Change]) {
-        if changes.is_empty() {
+    fn save(&self, edit: &Edit) {
+        if edit.changes.is_empty() {
             return;
         }
         let imp = self.imp();
@@ -594,24 +781,25 @@ impl ScoreView {
             let (Some(shown), Some(library)) = (shown.as_ref(), library.as_ref()) else {
                 return;
             };
-            let Some(ink) = &shown.ink else {
+            let Some(song) = shown.song else {
                 return;
             };
             // Kommt die Seite in der Setlist gleich noch einmal, gilt dort das Neue.
             let ids = imp.ids.borrow();
+            let is_shown = |position: Position| shown.view.positions().any(|at| at == position);
             imp.written.borrow_mut().retain(|position, _| {
-                *position == shown.position
-                    || position.page != shown.position.page
-                    || ids.get(position.song) != Some(&Some(ink.song))
+                is_shown(*position)
+                    || position.page != edit.page
+                    || ids.get(position.song) != Some(&Some(song))
             });
             library
                 .borrow_mut()
-                .save_annotations(ink.song, shown.position.page, changes)
+                .save_annotations(song, edit.page, &edit.changes)
         };
         if imp.log.get() {
             eprintln!(
                 "{} Kacheln in {:.1} ms gespeichert",
-                changes.len(),
+                edit.changes.len(),
                 start.elapsed().as_secs_f64() * 1000.0
             );
         }
@@ -624,12 +812,11 @@ impl ScoreView {
     }
 
     /// Anmerkungen einer Seite. `None`, wenn der Song nicht in der Bibliothek ist.
-    fn load_ink(&self, position: Position, page: &PageImage) -> Result<Option<Ink>, String> {
-        let Some((song, stored)) = self.stored(position)? else {
+    fn load_sheet(&self, position: Position, page: &PageImage) -> Result<Option<Sheet>, String> {
+        let Some((_, stored)) = self.stored(position)? else {
             return Ok(None);
         };
-        let sheet = Sheet::new(page.size, stored)?;
-        Ok(Some(Ink { song, sheet }))
+        Sheet::new(page.size, stored).map(Some)
     }
 
     /// Kennung des Songs und gespeicherte Kacheln der Seite.
@@ -662,8 +849,10 @@ impl ScoreView {
     }
 
     /// Zeigt die Songs ab der Stelle in `navigation`.
-    pub fn open(&self, songs: Vec<Source>, navigation: Navigation) {
+    pub fn open(&self, songs: Vec<Source>, mut navigation: Navigation) {
         self.close();
+        navigation.set_halves(self.imp().halves.get());
+        navigation.set_pairs(layout::has_pairs(self.imp().viewport.get()));
         let (songs, ids) = songs.into_iter().map(|song| (song.path, song.id)).unzip();
         self.imp().ids.replace(ids);
         let generation = self.imp().generation.get();
@@ -694,39 +883,47 @@ impl ScoreView {
         imp.navigation.replace(Navigation::default());
         imp.cache.borrow_mut().clear();
         imp.written.borrow_mut().clear();
+        imp.failed.borrow_mut().clear();
         imp.shown.replace(None);
         self.queue_draw();
     }
 
     pub fn forward(&self) -> bool {
-        self.turn(Navigation::upcoming)
+        self.turn(Navigation::forward)
     }
 
     pub fn back(&self) -> bool {
-        self.turn(Navigation::preceding)
+        self.turn(Navigation::back)
     }
 
     pub fn next_song(&self) -> bool {
-        self.turn(Navigation::next_song)
+        self.turn(|navigation| navigation.go(navigation.next_song()))
     }
 
     pub fn previous_song(&self) -> bool {
-        self.turn(Navigation::previous_song)
+        self.turn(|navigation| navigation.go(navigation.previous_song()))
     }
 
-    fn turn(&self, target: impl Fn(&Navigation) -> Option<Step>) -> bool {
+    /// Springt an den Anfang eines Songs.
+    pub fn open_song(&self, song: usize) -> bool {
+        self.turn(|navigation| navigation.go(navigation.song(song)))
+    }
+
+    fn turn(&self, turn: impl Fn(&mut Navigation) -> bool) -> bool {
         let imp = self.imp();
         {
             let mut navigation = imp.navigation.borrow_mut();
-            let left = navigation.page();
-            let target = target(&navigation);
-            if !navigation.go(target) {
+            let left = navigation.view();
+            if !turn(&mut navigation) {
                 return false;
             }
             // Eine wiederholte Seite zeigt beim nächsten Mal auch neue Notizen
             // im Rand.
-            if let Some(left) = left.filter(|left| navigation.page() != Some(*left)) {
-                imp.written.borrow_mut().remove(&left);
+            let pages = |view: Option<View>| view.into_iter().flat_map(View::positions);
+            for left in pages(left) {
+                if pages(navigation.view()).all(|page| page != left) {
+                    imp.written.borrow_mut().remove(&left);
+                }
             }
         }
         imp.turned_at.set(Some(Instant::now()));
@@ -749,11 +946,21 @@ impl ScoreView {
                         took.as_secs_f64() * 1000.0
                     );
                 }
+                imp.failed.borrow_mut().remove(&key.position);
+                if image.size.0 > image.size.1 {
+                    let new = imp.navigation.borrow_mut().set_wide(key.position.song);
+                    if new && layout::has_pairs(imp.viewport.get()) {
+                        // Neben dieser Seite ist kein Platz für eine zweite.
+                        self.refresh();
+                        self.emit(Notice::ViewChanged);
+                    }
+                }
                 if key.crop.is_some() {
-                    if self.wanted_detail() == Some(key)
+                    let wanted = self.wanted_details();
+                    if let Some(index) = wanted.iter().position(|wanted| *wanted == Some(key))
                         && let Some(shown) = imp.shown.borrow_mut().as_mut()
                     {
-                        shown.detail = Some((key, Picture::new(Rc::new(image))));
+                        shown.panes[index].detail = Some((key, Picture::new(Rc::new(image))));
                         self.queue_draw();
                     }
                 } else if self.wanted().contains(&key) {
@@ -762,12 +969,14 @@ impl ScoreView {
                 }
             }
             Event::RenderFailed { key, message } => {
-                if Some(key.position) == self.navigation().page() {
+                let view = self.navigation().view();
+                let is_visible =
+                    view.is_some_and(|view| view.positions().any(|at| at == key.position));
+                if is_visible {
                     if key.crop.is_none() {
                         // Lieber leer als eine falsche Seite.
-                        self.finish_stroke();
-                        imp.shown.replace(None);
-                        self.queue_draw();
+                        imp.failed.borrow_mut().insert(key.position);
+                        self.show_current();
                     }
                     self.emit(Notice::Failed(format!(
                         "Seite {} lässt sich nicht anzeigen: {message}",
@@ -778,7 +987,7 @@ impl ScoreView {
         }
     }
 
-    /// Aktuelle Seite zuerst, dann die nächste.
+    /// Sichtbare Seiten zuerst, dann die nach dem Weiterblättern.
     fn wanted(&self) -> Vec<PageKey> {
         let viewport = self.imp().viewport.get();
         if viewport.width <= 0 || viewport.height <= 0 {
@@ -786,29 +995,35 @@ impl ScoreView {
         }
         let navigation = self.navigation();
         let dark = self.imp().dark.get();
-        let mut wanted: Vec<_> = navigation
-            .page()
+        let mut wanted: Vec<PageKey> = Vec::new();
+        for view in [navigation.view(), navigation.upcoming_view()]
             .into_iter()
-            .chain(navigation.upcoming_page())
-            .map(|position| PageKey {
-                position,
-                viewport,
-                crop: None,
-                written: self.written(position),
-                dark,
-            })
-            .collect();
-        // Dieselbe Seite zweimal nacheinander.
-        wanted.dedup();
+            .flatten()
+        {
+            for slot in layout::slots(view, viewport, 0.0) {
+                // Dieselbe Seite kommt vielleicht gleich noch einmal.
+                if wanted.iter().all(|key| key.position != slot.position) {
+                    wanted.push(PageKey {
+                        position: slot.position,
+                        viewport: slot.viewport,
+                        crop: None,
+                        written: self.written(slot.position),
+                        dark,
+                    });
+                }
+            }
+        }
         wanted
     }
 
-    fn wanted_detail(&self) -> Option<PageKey> {
+    /// Je sichtbarer Seite der gewünschte scharfe Ausschnitt.
+    fn wanted_details(&self) -> Vec<Option<PageKey>> {
         let shown = self.imp().shown.borrow();
         shown
             .as_ref()
-            .filter(|shown| Some(shown.position) == self.navigation().page())?
-            .wanted_detail(self.imp().viewport.get(), self.imp().dark.get())
+            .filter(|shown| Some(shown.view) == self.navigation().view())
+            .map(|shown| shown.wanted_details(self.imp().viewport.get(), self.imp().dark.get()))
+            .unwrap_or_default()
     }
 
     /// Gibt Überflüssiges frei, bestellt Fehlendes und zeigt, was da ist.
@@ -818,69 +1033,148 @@ impl ScoreView {
         if wanted.is_empty() {
             return;
         }
-        imp.written
-            .borrow_mut()
-            .retain(|position, _| wanted.iter().any(|key| key.position == *position));
-        let mut missing = {
+        let is_wanted = |position: &Position| wanted.iter().any(|key| key.position == *position);
+        imp.written.borrow_mut().retain(|at, _| is_wanted(at));
+        imp.failed.borrow_mut().retain(is_wanted);
+        let missing = {
             let mut cache = imp.cache.borrow_mut();
             cache.retain_pages(&wanted);
             cache.missing(&wanted)
         };
-        let present = {
+        let present: Vec<_> = {
             let shown = imp.shown.borrow();
-            let detail = shown.as_ref().and_then(|shown| shown.detail.as_ref());
-            detail.map(|(key, _)| *key)
+            let panes = shown.iter().flat_map(|shown| &shown.panes);
+            panes
+                .map(|pane| pane.detail.as_ref().map(|(key, _)| *key))
+                .collect()
         };
-        if let Some(detail) = self.wanted_detail().filter(|key| Some(*key) != present) {
-            // Vor der nächsten Seite, die gerade niemand sieht.
-            missing.insert(0, detail);
-        }
+        // Vor der nächsten Seite, die gerade niemand sieht.
+        let mut order: Vec<_> = self
+            .wanted_details()
+            .into_iter()
+            .zip(present)
+            .filter(|(wanted, present)| wanted != present)
+            .filter_map(|(wanted, _)| wanted)
+            .collect();
+        order.extend(missing);
         if let Some(renderer) = imp.renderer.borrow().as_ref() {
-            renderer.request(missing);
+            renderer.request(order);
         }
         self.show_current();
     }
 
     fn show_current(&self) {
         let imp = self.imp();
-        let Some(position) = self.navigation().page() else {
+        let Some(view) = self.navigation().view() else {
             return;
         };
-        let Some(page) = imp.cache.borrow().get(position).cloned() else {
+        let pages: Option<Vec<_>> = {
+            let (cache, failed) = (imp.cache.borrow(), imp.failed.borrow());
+            view.positions()
+                .filter(|position| !failed.contains(position))
+                .map(|position| Some((position, cache.get(position)?.clone())))
+                .collect()
+        };
+        // Erst wenn alles da ist, und nie eine helle neben einer dunklen Seite.
+        let Some(pages) = pages else {
             return;
         };
-        if let Some(shown) = imp.shown.borrow_mut().as_mut()
-            && shown.position == position
-        {
-            if !Rc::ptr_eq(&shown.page.image, &page) {
-                // Dieselbe Seite in neuer Größe oder Farbe behält Anmerkungen
-                // und Ausschnitt.
-                shown.detail.take_if(|(key, _)| key.dark != page.dark);
-                shown.page = Picture::new(page);
-                self.queue_draw();
-            }
+        if pages.iter().any(|(_, page)| page.dark != pages[0].1.dark) {
             return;
         }
-        self.finish_stroke();
-        // Auf der neuen Seite schreibt der Stift erst nach neuem Aufsetzen.
-        imp.pen.set(None);
-        let ink = self.load_ink(position, &page).unwrap_or_else(|message| {
-            self.emit(Notice::Failed(format!(
-                "Anmerkungen lassen sich nicht laden: {message}"
-            )));
-            None
-        });
-        // Jede neue Seite ist zuerst ganz zu sehen.
+        let viewport = imp.viewport.get();
+        let mut slots = layout::slots(view, viewport, 0.0);
+        if let (View::Halves { .. }, [(_, top), (_, bottom)]) = (view, &pages[..]) {
+            let cut = calm_cut([top, bottom], &slots[0]);
+            slots = layout::slots(view, viewport, cut);
+        }
+        // Dieselbe Seite kann links und rechts stehen.
+        let image = |position: Position| {
+            let page = pages.iter().find(|(at, _)| *at == position);
+            page.map(|(_, page)| page.clone())
+        };
+        let new: Vec<_> = slots
+            .into_iter()
+            .filter_map(|slot| Some((slot, image(slot.position)?)))
+            .collect();
+
+        let is_same_view = imp.shown.borrow().as_ref().map(|shown| shown.view) == Some(view);
+        if is_same_view {
+            let shown = imp.shown.borrow();
+            let panes = shown.iter().flat_map(|shown| &shown.panes);
+            let is_new = |(pane, (slot, page)): (&Pane, &(Slot, Rc<PageImage>))| {
+                pane.slot != *slot || !Rc::ptr_eq(&pane.page.image, page)
+            };
+            let count = shown.as_ref().map_or(0, |shown| shown.panes.len());
+            if count == new.len() && !panes.zip(&new).any(is_new) {
+                return;
+            }
+        } else {
+            self.finish_stroke();
+            // Auf neuen Seiten schreibt der Stift erst nach neuem Aufsetzen.
+            imp.pen.set(None);
+        }
+
+        let song = view.positions().next().map_or(0, |at| at.song);
+        let mut old = imp.shown.take();
+        // Was sichtbar bleibt, behält seine Anmerkungen und fertigen Stücke.
+        let is_same_song = |shown: &Shown| shown.view.positions().all(|at| at.song == song);
+        old.take_if(|shown| !is_same_song(shown));
+        let (mut old_panes, mut sheets, zoom, grabbed, writing) = match old {
+            Some(old) if is_same_view => {
+                (old.panes, old.sheets, old.zoom, old.grabbed, old.writing)
+            }
+            Some(old) => (old.panes, old.sheets, Zoom::default(), None, None),
+            // Jede neue Seite ist zuerst ganz zu sehen.
+            None => (Vec::new(), Sheets::default(), Zoom::default(), None, None),
+        };
+        sheets.retain(|page| view.positions().any(|at| at.page == page));
+        for (position, page) in &pages {
+            if sheets.get(position.page).is_some() {
+                continue;
+            }
+            match self.load_sheet(*position, page) {
+                Ok(Some(sheet)) => sheets.insert(position.page, sheet),
+                Ok(None) => {}
+                Err(message) => self.emit(Notice::Failed(format!(
+                    "Anmerkungen lassen sich nicht laden: {message}"
+                ))),
+            }
+        }
+        let panes = new
+            .into_iter()
+            .map(|(slot, page)| {
+                let same = |pane: &Pane| pane.slot.position == slot.position;
+                let old = old_panes.iter().position(same);
+                let old = old.map(|index| old_panes.remove(index));
+                let (picture, detail) = match old {
+                    Some(old) => (Some(old.page), old.detail),
+                    None => (None, None),
+                };
+                Pane {
+                    slot,
+                    // Dieselbe Seite in neuer Größe oder Farbe behält ihren Ausschnitt.
+                    detail: detail.filter(|(key, _)| is_same_view && key.dark == page.dark),
+                    page: picture
+                        .filter(|picture| Rc::ptr_eq(&picture.image, &page))
+                        .unwrap_or_else(|| Picture::new(page)),
+                }
+            })
+            .collect();
         imp.shown.replace(Some(Shown {
-            position,
-            page: Picture::new(page),
-            detail: None,
-            zoom: Zoom::default(),
-            grabbed: None,
-            ink,
+            view,
+            panes,
+            zoom,
+            grabbed,
+            song: imp.ids.borrow().get(song).copied().flatten(),
+            sheets,
+            writing,
         }));
-        self.emit(Notice::UndoChanged);
         self.queue_draw();
+        if is_same_view {
+            return;
+        }
+        self.emit(Notice::UndoChanged);
         if let Some(turned_at) = imp.turned_at.take()
             && imp.log.get()
         {
@@ -909,7 +1203,18 @@ impl ScoreView {
             self.imp().written.borrow_mut().clear();
             if let Some(shown) = self.imp().shown.borrow_mut().as_mut() {
                 shown.zoom = Zoom::default();
-                shown.detail = None;
+                for pane in &mut shown.panes {
+                    pane.detail = None;
+                }
+            }
+            let pairs = layout::has_pairs(viewport);
+            if self.imp().navigation.borrow_mut().set_pairs(pairs) {
+                // Nicht mitten in der Größenänderung, die Leisten hängen daran.
+                glib::idle_add_local_once(glib::clone!(
+                    #[weak(rename_to = view)]
+                    self,
+                    move || view.emit(Notice::ViewChanged)
+                ));
             }
             self.refresh();
         }

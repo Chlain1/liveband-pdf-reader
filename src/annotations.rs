@@ -11,6 +11,7 @@ use std::ops::Range;
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 
 use crate::dark;
+use crate::stamps::Print;
 
 /// Kantenlänge einer Kachel.
 const TILE: usize = 256;
@@ -63,7 +64,7 @@ impl Layer {
     }
 }
 
-/// Stärke der Farbstifte.
+/// Stärke der Farbstifte und Größe der Stempel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Width {
     Fine,
@@ -76,6 +77,19 @@ pub enum Tool {
     Pen(Layer, Width),
     Marker,
     Eraser,
+    /// Text oder ein fertiges Zeichen.
+    Stamp(Layer, Width),
+}
+
+impl Width {
+    /// Schriftgröße in Maskenpixeln, auf A4 sind das 4, 6 und 10 Millimeter.
+    pub fn letters(self) -> f64 {
+        match self {
+            Self::Fine => 24.0,
+            Self::Medium => 34.0,
+            Self::Bold => 52.0,
+        }
+    }
 }
 
 impl Tool {
@@ -88,13 +102,14 @@ impl Tool {
             Self::Pen(_, Width::Bold) => 1.8 + 4.2 * pressure,
             Self::Marker => 13.0,
             Self::Eraser => 16.0,
+            Self::Stamp(..) => 0.0,
         }
     }
 
     /// `None`: Das Werkzeug wirkt auf alle Ebenen.
     fn layer(self) -> Option<Layer> {
         match self {
-            Self::Pen(layer, _) => Some(layer),
+            Self::Pen(layer, _) | Self::Stamp(layer, _) => Some(layer),
             Self::Marker => Some(Layer::Marker),
             Self::Eraser => None,
         }
@@ -185,7 +200,7 @@ impl Dot {
     }
 }
 
-/// Der laufende Strich. Er lebt nur, bis der Stift abhebt.
+/// Der laufende Strich oder Stempel. Er lebt nur, bis der Stift abhebt.
 struct Stroke {
     tool: Tool,
     /// Letzter gemeldeter Punkt.
@@ -317,7 +332,10 @@ impl Sheet {
             return (None, Vec::new());
         };
         let last = stroke.last;
-        let area = self.line(&mut stroke, last);
+        let area = match stroke.tool {
+            Tool::Stamp(..) => None,
+            _ => self.line(&mut stroke, last),
+        };
         let mut changes = Vec::new();
         let mut step = Vec::new();
         for (key, before) in stroke.before {
@@ -331,20 +349,83 @@ impl Sheet {
             }
         }
         if !step.is_empty() {
-            if self.undo.len() == UNDO_STEPS {
-                self.undo.pop_front();
-            }
             self.undo.push_back(step);
         }
         (area, changes)
     }
 
-    pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+    /// Stempelt mittig auf diese Stelle. Bis `pen_up` lässt sich der Stempel mit
+    /// weiteren Aufrufen verschieben.
+    pub fn stamp(&mut self, layer: Layer, print: &Print, x: f64, y: f64) -> Option<Area> {
+        let earlier = self.cancel();
+        let dot = Dot {
+            x: x as f32,
+            y: y as f32,
+            radius: 0.0,
+        };
+        let mut stroke = Stroke {
+            tool: Tool::Stamp(layer, Width::Medium),
+            last: dot,
+            drawn: dot,
+            before: BTreeMap::new(),
+        };
+        // Links oben, kann auch außerhalb der Seite liegen.
+        let corner = |center: f64, length: usize| (center - length as f64 / 2.0).round() as i64;
+        let (left, top) = (corner(x, print.width), corner(y, print.height()));
+        let inside = |start: i64, length: usize, page: usize| {
+            let edge = |at: i64| at.clamp(0, page as i64) as usize;
+            edge(start)..edge(start + length as i64)
+        };
+        let columns = inside(left, print.width, self.area.right);
+        let rows = inside(top, print.height(), self.area.bottom);
+        let area = Area {
+            left: columns.start,
+            top: rows.start,
+            right: columns.end,
+            bottom: rows.end,
+        };
+        for y in area.top / TILE..area.bottom.div_ceil(TILE) {
+            for x in area.left / TILE..area.right.div_ceil(TILE) {
+                let whole = Area::tile(x, y);
+                let Some(part) = area.intersection(whole) else {
+                    continue;
+                };
+                let key = Key { layer, x, y };
+                let tile = self.tiles.get(&key);
+                stroke.before.insert(key, tile.map(|tile| pack(tile)));
+                let tile = self
+                    .tiles
+                    .entry(key)
+                    .or_insert_with(|| vec![0; TILE * TILE].into());
+                for y in part.top..part.bottom {
+                    let from = (y as i64 - top) as usize * print.width;
+                    for x in part.left..part.right {
+                        let pixel = &mut tile[(y - whole.top) * TILE + x - whole.left];
+                        *pixel = (*pixel).max(print.mask[from + (x as i64 - left) as usize]);
+                    }
+                }
+            }
+        }
+        self.stroke = Some(stroke);
+        let stamped = (area.left < area.right && area.top < area.bottom).then_some(area);
+        join(earlier, stamped)
+    }
+
+    /// Verwirft, was seit dem Aufsetzen des Stifts entstanden ist.
+    pub fn cancel(&mut self) -> Option<Area> {
+        let mut area = None;
+        for (key, before) in self.stroke.take()?.before {
+            match before.and_then(|mask| unpack(&mask).ok()) {
+                Some(tile) => self.tiles.insert(key, tile),
+                None => self.tiles.remove(&key),
+            };
+            area = join(area, Some(Area::tile(key.x, key.y)));
+        }
+        area
     }
 
     /// Nimmt den letzten Strich zurück. Ergebnis wie bei `pen_up`.
-    pub fn undo(&mut self) -> Result<(Option<Area>, Vec<Change>), String> {
+    fn undo(&mut self) -> Result<(Option<Area>, Vec<Change>), String> {
         let changes = self.undo.pop_back().unwrap_or_default();
         let mut area = None;
         for Change { key, mask } in &changes {
@@ -450,10 +531,7 @@ impl Sheet {
             bottom: rows.end,
         };
 
-        // Macht aus der Rampe von zwei Maskenpixeln eine von einem Seitenpixel,
-        // sonst wären vergrößerte Striche unscharf. In 1/256.
-        let sharpness = ((2.0 / page.step).max(1.0) * 256.0) as i32;
-
+        let sharpness = sharpness(page.step);
         let row_length = (cut.right - cut.left) * 4;
         let mut result: Option<Vec<u8>> = None;
         for layer in Layer::ALL {
@@ -487,14 +565,8 @@ impl Sheet {
                 });
                 let line = &mut pixels[index * row_length..][..row_length];
                 let (line, _) = line.as_chunks_mut::<4>();
-                for (pixel, &(left, right, fx)) in line.iter_mut().zip(&columns.at) {
-                    let mix = |a: u8, b: u8, f: u32| u32::from(a) * (256 - f) + u32::from(b) * f;
-                    let mixed = (mix(upper[left], upper[right], fx) * (256 - fy)
-                        + mix(lower[left], lower[right], fx) * fy)
-                        >> 8;
-                    let half = 255 * 128;
-                    let sharp = (((mixed as i32 - half) * sharpness) >> 8) + half;
-                    let alpha = (sharp >> 8).clamp(0, 255) as u32;
+                for (pixel, column) in line.iter_mut().zip(&columns.at) {
+                    let alpha = u32::from(sharp(upper, lower, column, fy, sharpness));
                     if alpha == 0 {
                         continue;
                     }
@@ -512,6 +584,42 @@ impl Sheet {
             }
         }
         result
+    }
+
+    /// Eine Farbe zum Drucken. `None`, wenn in ihr nichts geschrieben ist.
+    pub fn print(&self, layer: Layer) -> Option<PrintedLayer> {
+        const FINENESS: usize = 3;
+        let tiles = self.tiles.keys().filter(|key| key.layer == layer);
+        let area = tiles
+            .map(|key| Area::tile(key.x, key.y))
+            .reduce(Area::union)?
+            .intersection(self.area)?;
+        let mask = self.patch(layer, area)?;
+        let step = 1.0 / FINENESS as f64;
+        let samples =
+            |start: usize, end: usize| Samples::new(start * FINENESS..end * FINENESS, step, end).at;
+        // Die Gewichte zählen ab dem Rand der Fläche.
+        let columns = samples(0, area.right - area.left);
+        let rows = samples(0, area.bottom - area.top);
+        let sharpness = sharpness(step);
+        let width = area.right - area.left;
+        let mut fine = Vec::with_capacity(columns.len() * rows.len());
+        for (top, bottom, fy) in rows {
+            let upper = &mask[top * width..][..width];
+            let lower = &mask[bottom * width..][..width];
+            fine.extend(
+                columns
+                    .iter()
+                    .map(|column| sharp(upper, lower, column, fy, sharpness)),
+            );
+        }
+        Some(PrintedLayer {
+            left: area.left * FINENESS,
+            top: area.top * FINENESS,
+            width: columns.len(),
+            mask: fine,
+            fineness: FINENESS,
+        })
     }
 
     /// Zusammenhängender Ausschnitt einer Maske. `None`, wenn dort nichts steht.
@@ -532,6 +640,118 @@ impl Sheet {
             }
         }
         patch
+    }
+}
+
+/// Eine Farbe einer Seite, feiner als ihre Maske und mit scharfen Kanten.
+pub struct PrintedLayer {
+    /// Linke obere Ecke auf der Seite, in den feineren Pixeln.
+    pub left: usize,
+    pub top: usize,
+    pub width: usize,
+    /// Deckung, ein Byte je Pixel.
+    pub mask: Vec<u8>,
+    /// So viele Pixel kommen auf ein Maskenpixel.
+    pub fineness: usize,
+}
+
+/// Macht aus der Rampe von zwei Maskenpixeln eine von einem Seitenpixel, sonst
+/// wären vergrößerte Striche unscharf. In 1/256.
+fn sharpness(step: f64) -> i32 {
+    ((2.0 / step).max(1.0) * 256.0) as i32
+}
+
+/// Deckung zwischen vier Maskenpixeln, zwei aus der oberen und zwei aus der
+/// unteren Zeile.
+fn sharp(
+    upper: &[u8],
+    lower: &[u8],
+    &(left, right, fx): &(usize, usize, u32),
+    fy: u32,
+    sharpness: i32,
+) -> u8 {
+    let mix = |a: u8, b: u8, f: u32| u32::from(a) * (256 - f) + u32::from(b) * f;
+    let mixed = (mix(upper[left], upper[right], fx) * (256 - fy)
+        + mix(lower[left], lower[right], fx) * fy)
+        >> 8;
+    let half = 255 * 128;
+    let sharp = (((mixed as i32 - half) * sharpness) >> 8) + half;
+    (sharp >> 8).clamp(0, 255) as u8
+}
+
+/// Was an einer Seite geändert wurde.
+#[derive(Debug, PartialEq)]
+pub struct Edit {
+    pub page: usize,
+    pub area: Option<Area>,
+    /// Zu speichern.
+    pub changes: Vec<Change>,
+}
+
+/// Anmerkungen aller sichtbaren Seiten eines Songs. Rückgängig machen lassen sich
+/// die letzten Schritte, egal auf welcher Seite sie waren.
+#[derive(Default)]
+pub struct Sheets {
+    sheets: BTreeMap<usize, Sheet>,
+    /// Die Seite zu jedem Schritt.
+    steps: VecDeque<usize>,
+}
+
+impl Sheets {
+    pub fn get(&self, page: usize) -> Option<&Sheet> {
+        self.sheets.get(&page)
+    }
+
+    pub fn get_mut(&mut self, page: usize) -> Option<&mut Sheet> {
+        self.sheets.get_mut(&page)
+    }
+
+    pub fn insert(&mut self, page: usize, sheet: Sheet) {
+        self.sheets.insert(page, sheet);
+    }
+
+    /// Gibt alle anderen Seiten frei.
+    pub fn retain(&mut self, keep: impl Fn(usize) -> bool) {
+        self.sheets.retain(|page, _| keep(*page));
+        self.steps.retain(|page| keep(*page));
+    }
+
+    /// Beendet den laufenden Strich. `None`, wenn es keinen gibt.
+    pub fn pen_up(&mut self) -> Option<Edit> {
+        let (&page, sheet) = self
+            .sheets
+            .iter_mut()
+            .find(|(_, sheet)| sheet.stroke.is_some())?;
+        let (area, changes) = sheet.pen_up();
+        if !changes.is_empty() {
+            self.steps.push_back(page);
+        }
+        if self.steps.len() > UNDO_STEPS
+            && let Some(oldest) = self.steps.pop_front()
+            && let Some(sheet) = self.sheets.get_mut(&oldest)
+        {
+            sheet.undo.pop_front();
+        }
+        Some(Edit {
+            page,
+            area,
+            changes,
+        })
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.steps.is_empty()
+    }
+
+    /// Nimmt den letzten Schritt zurück. `None`, wenn es keinen gibt.
+    pub fn undo(&mut self) -> Option<Result<Edit, String>> {
+        let page = self.steps.pop_back()?;
+        let undone = self.sheets.get_mut(&page)?.undo();
+        Some(undone.map(|(area, changes)| Edit {
+            page,
+            area,
+            changes,
+        }))
     }
 }
 
@@ -704,27 +924,118 @@ mod tests {
 
     #[test]
     fn undo_goes_back_ten_steps() {
-        let mut sheet = sheet();
+        let mut sheets = Sheets::default();
+        sheets.insert(0, sheet());
         let mut stored = BTreeMap::new();
         for step in 0..12 {
-            let changes = draw(&mut sheet, RED, &[(20.0 + 40.0 * f64::from(step), 30.0)]);
-            store(&mut stored, changes);
+            let x = 20.0 + 40.0 * f64::from(step);
+            sheets.get_mut(0).unwrap().pen_down(RED, x, 30.0, 0.5);
+            store(&mut stored, sheets.pen_up().unwrap().changes);
         }
         for _ in 0..10 {
-            assert!(sheet.can_undo());
-            let (area, changes) = sheet.undo().unwrap();
-            assert!(area.is_some());
-            store(&mut stored, changes);
+            assert!(sheets.can_undo());
+            let edit = sheets.undo().unwrap().unwrap();
+            assert!(edit.area.is_some());
+            store(&mut stored, edit.changes);
         }
-        assert!(!sheet.can_undo());
-        assert_eq!(sheet.undo().unwrap(), (None, Vec::new()));
+        assert!(!sheets.can_undo());
+        assert_eq!(sheets.undo(), None);
 
+        let sheet = sheets.get(0).unwrap();
+        assert!(sheet.undo.is_empty());
         let reloaded = Sheet::new(A4, stored.into_iter().collect()).unwrap();
-        for sheet in [&sheet, &reloaded] {
+        for sheet in [sheet, &reloaded] {
             assert_eq!(pixel(sheet, Layer::Red, 60, 30), 255);
             assert_eq!(pixel(sheet, Layer::Red, 100, 30), 0);
         }
         assert_eq!(sheet.tiles, reloaded.tiles);
+    }
+
+    #[test]
+    fn undo_follows_the_order_across_pages() {
+        let mut sheets = Sheets::default();
+        for page in [3, 4] {
+            sheets.insert(page, sheet());
+        }
+        assert_eq!(sheets.pen_up(), None);
+        let mark = |sheets: &mut Sheets, page: usize, x: f64| {
+            let sheet = sheets.get_mut(page).unwrap();
+            sheet.pen_down(RED, x, 30.0, 0.5);
+            assert_eq!(sheets.pen_up().unwrap().page, page);
+        };
+        // Zwölf Schritte, abwechselnd auf beiden Seiten.
+        for step in 0..12_u32 {
+            mark(
+                &mut sheets,
+                3 + step as usize % 2,
+                20.0 + 40.0 * f64::from(step),
+            );
+        }
+        let steps: Vec<_> = std::iter::from_fn(|| Some(sheets.undo()?.unwrap().page)).collect();
+        assert_eq!(steps, [4, 3, 4, 3, 4, 3, 4, 3, 4, 3]);
+        // Von jeder Seite ist der erste Schritt nicht mehr rückgängig zu machen.
+        for (page, x) in [(3, 20), (4, 60)] {
+            let sheet = sheets.get(page).unwrap();
+            assert_eq!(pixel(sheet, Layer::Red, x, 30), 255);
+            assert_eq!(pixel(sheet, Layer::Red, x + 80, 30), 0);
+        }
+
+        // Eine umgeblätterte Seite nimmt ihre Schritte mit.
+        mark(&mut sheets, 3, 500.0);
+        mark(&mut sheets, 4, 500.0);
+        sheets.retain(|page| page == 3);
+        assert_eq!(sheets.undo().unwrap().unwrap().page, 3);
+        assert!(!sheets.can_undo() && sheets.get(4).is_none());
+    }
+
+    /// Volles Rechteck als Stempel.
+    fn block(width: usize, height: usize) -> Print {
+        Print {
+            width,
+            mask: vec![255; width * height],
+        }
+    }
+
+    #[test]
+    fn stamps_can_be_moved_until_the_pen_lifts() {
+        let mut sheet = sheet();
+        draw(&mut sheet, RED, &[(100.0, 100.0), (140.0, 100.0)]);
+        let before = sheet.tiles.clone();
+        let print = block(40, 20);
+        // Über eine Kachelgrenze und wieder zurück auf den Strich.
+        assert!(sheet.stamp(Layer::Red, &print, 256.0, 256.0).is_some());
+        assert_eq!(sheet.tiles.len(), 4);
+        assert!(sheet.stamp(Layer::Red, &print, 120.0, 100.0).is_some());
+        let (_, changes) = sheet.pen_up();
+        assert_eq!((changes.len(), sheet.tiles.len()), (1, 1));
+        let red = |x, y| pixel(&sheet, Layer::Red, x, y);
+        assert_eq!([red(100, 90), red(139, 109)], [255, 255]);
+        assert_eq!([red(99, 90), red(140, 109), red(256, 256)], [0, 0, 0]);
+
+        // Ein Schritt macht den ganzen Stempel rückgängig.
+        sheet.undo().unwrap();
+        assert_eq!(sheet.tiles, before);
+        // Verworfen bleibt gar nichts.
+        sheet.stamp(Layer::Blue, &print, 700.0, 700.0);
+        assert!(sheet.cancel().is_some());
+        assert_eq!(sheet.tiles, before);
+        assert_eq!((sheet.cancel(), sheet.pen_up()), (None, (None, Vec::new())));
+    }
+
+    #[test]
+    fn stamps_are_cut_off_at_the_edge() {
+        let mut sheet = sheet();
+        let print = block(40, 20);
+        for (x, y) in [(-500.0, 100.0), (100.0, 9000.0)] {
+            assert_eq!(sheet.stamp(Layer::Red, &print, x, y), None);
+            assert!(sheet.pen_up().1.is_empty() && sheet.tiles.is_empty());
+        }
+        sheet.stamp(Layer::Red, &print, 0.0, 0.0);
+        assert_eq!(sheet.pen_up().1.len(), 1);
+        assert_eq!(pixel(&sheet, Layer::Red, 19, 9), 255);
+        assert_eq!(pixel(&sheet, Layer::Red, 20, 10), 0);
+        sheet.stamp(Layer::Red, &print, 1131.0, 1600.0);
+        assert_eq!(sheet.pen_up().1.len(), 1);
     }
 
     #[test]

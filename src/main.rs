@@ -2,6 +2,7 @@ mod annotations;
 mod backup;
 mod contact;
 mod dark;
+mod layout;
 mod library;
 mod library_view;
 mod margins;
@@ -11,6 +12,8 @@ mod page_order;
 mod renderer;
 mod reorder;
 mod score_view;
+mod share;
+mod stamps;
 mod tool_bar;
 mod touch;
 mod window;
@@ -27,7 +30,24 @@ use window::Window;
 
 const APP_ID: &str = "io.github.chlain1.LivebandPdfReader";
 
+/// Gibt große Speicherblöcke wie Seitenbilder nach Gebrauch sofort ans System
+/// zurück. glibc hebt die Schwelle sonst von selbst an und behält sie.
+#[cfg(target_env = "gnu")]
+fn return_large_blocks() {
+    use std::ffi::c_int;
+    unsafe extern "C" {
+        fn mallopt(option: c_int, value: c_int) -> c_int;
+    }
+    // Aus malloc.h.
+    const M_MMAP_THRESHOLD: c_int = -3;
+    // SAFETY: Passt zur Deklaration in malloc.h und läuft vor allen Threads.
+    unsafe { mallopt(M_MMAP_THRESHOLD, 128 * 1024) };
+}
+
 fn main() -> glib::ExitCode {
+    #[cfg(target_env = "gnu")]
+    return_large_blocks();
+
     // Cairo statt Grafikkarte braucht weniger als halb so viel Arbeitsspeicher
     // und reicht für stehende Seiten. `GSK_RENDERER=gl` schaltet zurück.
     if std::env::var_os("GSK_RENDERER").is_none() {

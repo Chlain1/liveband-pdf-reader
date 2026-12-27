@@ -7,14 +7,12 @@ publish = false
 
 [dependencies]
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+# Bringt GTK ohnehin mit, hier nur um das Schreiben von PDFs erweitert.
+cairo-rs = { version = "0.22", features = ["pdf"] }
 flate2 = "1"
 gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
 poppler = { package = "poppler-rs", version = "0.26" }
 rusqlite = { version = "0.44", default-features = false }
-
-[dev-dependencies]
-# Nur für Tests: erzeugt kleine PDFs zum Rendern.
-cairo-rs = { version = "0.22", features = ["pdf"] }
 
 [profile.release]
 opt-level = "s"

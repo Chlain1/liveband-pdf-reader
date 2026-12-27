@@ -9,7 +9,10 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use crate::library::{Library, Place, State};
-use crate::library_view::{LibraryView, TOUCH, Track, dark_button, icon_button, show_toast};
+use crate::library_view::{
+    LibraryView, TOUCH, Track, boxed_list, column, dark_button, icon_button, list_dialog,
+    menu_button, menu_item, show_toast, song_row,
+};
 use crate::navigation::{Navigation, Step};
 use crate::page_order;
 use crate::renderer;
@@ -19,6 +22,8 @@ use crate::touch;
 
 const LIBRARY: &str = "library";
 const SCORE: &str = "score";
+/// So lange bleiben die Infos zu einem Song nach dem Aufschlagen stehen.
+const INFO: Duration = Duration::from_secs(8);
 /// So lange nach dem Blättern wird die Seite gemerkt. Schnelles Blättern soll
 /// nicht auf die Platte warten.
 const REMEMBER: Duration = Duration::from_millis(300);
@@ -29,6 +34,7 @@ const REMEMBER_RESUMED: Duration = Duration::from_secs(3);
 /// Ein geöffneter Song.
 struct Playing {
     title: String,
+    info: String,
     /// Kennung in der Bibliothek.
     song: Option<i64>,
     /// Platz in der Setlist.
@@ -43,6 +49,15 @@ pub struct Window {
     title: adw::WindowTitle,
     tools: ToolBar,
     songs: gtk::CenterBox,
+    /// Infos zum Song, über den Noten.
+    info: gtk::Revealer,
+    info_text: gtk::Label,
+    /// Läuft, solange die Infos auch ohne Leisten zu sehen sind.
+    info_timer: RefCell<Option<glib::SourceId>>,
+    /// Der Song, dessen Infos zuletzt erschienen sind.
+    informed: Cell<Option<usize>>,
+    /// Teil des Menüs, der den aktuellen Song weitergibt.
+    share: gtk::Box,
     previous: gtk::Button,
     next: gtk::Button,
     view: ScoreView,
@@ -64,23 +79,62 @@ impl Window {
         let header = adw::HeaderBar::builder().title_widget(&title).build();
         header.pack_start(&close);
         let tools = ToolBar::new(&view);
+        let (menu, items) = menu_button("view-more-symbolic", "Menü");
+        items.append(
+            &gtk::CheckButton::builder()
+                .label("Halbe Seiten blättern")
+                .action_name("win.halves")
+                .height_request(TOUCH)
+                .margin_start(6)
+                .margin_end(12)
+                .build(),
+        );
+        // Gefüllt wird das, sobald es das Fenster gibt.
+        let share = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        items.append(&share);
+        header.pack_end(&menu);
         header.pack_end(&dark_button());
         header.pack_end(tools.widget());
 
         let previous = song_button("Voriger Song");
         let next = song_button("Nächster Song");
+        let list = song_button("Zu einem Song springen");
+        list.set_child(Some(
+            &adw::ButtonContent::builder()
+                .icon_name("view-list-symbolic")
+                .label("Songliste")
+                .build(),
+        ));
         let songs = gtk::CenterBox::builder()
             .margin_top(6)
             .margin_bottom(6)
             .margin_start(6)
             .margin_end(6)
             .start_widget(&previous)
+            .center_widget(&list)
             .end_widget(&next)
             .build();
 
+        let info_text = gtk::Label::builder()
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .max_width_chars(50)
+            .css_classes(["osd", "song-info"])
+            .build();
+        let info = gtk::Revealer::builder()
+            .child(&info_text)
+            .transition_type(gtk::RevealerTransitionType::Crossfade)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Start)
+            // Finger und Stift erreichen die Noten darunter.
+            .can_target(false)
+            .build();
+        let content = gtk::Overlay::builder().child(&view).build();
+        content.add_overlay(&info);
+
         // Die Leisten liegen über den Noten, damit die Seite nie springt.
         let bars = adw::ToolbarView::builder()
-            .content(&view)
+            .content(&content)
             .extend_content_to_top_edge(true)
             .extend_content_to_bottom_edge(true)
             .top_bar_style(adw::ToolbarStyle::Raised)
@@ -88,6 +142,10 @@ impl Window {
             .build();
         bars.add_top_bar(&header);
         bars.add_bottom_bar(&songs);
+        bars.bind_property("top-bar-height", &info, "margin-top")
+            .transform_to(|_, height: i32| Some(height + 12))
+            .sync_create()
+            .build();
 
         let stack = gtk::Stack::new();
         stack.add_named(&bars, Some(SCORE));
@@ -109,6 +167,11 @@ impl Window {
             title,
             tools,
             songs,
+            info,
+            info_text,
+            info_timer: RefCell::default(),
+            informed: Cell::default(),
+            share,
             previous,
             next,
             view,
@@ -121,6 +184,15 @@ impl Window {
         this.add_library();
         this.add_switches();
 
+        this.share.append(&menu_item(
+            &menu,
+            "Als PDF mit Anmerkungen …",
+            glib::clone!(
+                #[weak]
+                this,
+                move || this.share_song()
+            ),
+        ));
         close.connect_clicked(glib::clone!(
             #[weak]
             this,
@@ -140,14 +212,21 @@ impl Window {
                 this.view.next_song();
             }
         ));
+        list.connect_clicked(glib::clone!(
+            #[weak]
+            this,
+            move |_| this.show_songs()
+        ));
         this.view.set_listener(glib::clone!(
             #[weak]
             this,
             move |notice| match notice {
                 Notice::PageChanged => {
                     this.update_position();
+                    this.inform();
                     this.remember_after(REMEMBER);
                 }
+                Notice::ViewChanged => this.update_position(),
                 Notice::UndoChanged => this.tools.set_can_undo(this.view.can_undo()),
                 Notice::Failed(message) => show_toast(&this.toasts, &message),
             }
@@ -173,6 +252,7 @@ impl Window {
                 #[weak]
                 this,
                 move |count| {
+                    this.stop_informing();
                     this.show_bars(!this.bars.reveals_top_bars());
                     if count == 2 && !this.dev && !this.window.is_fullscreen() {
                         this.window.fullscreen();
@@ -226,7 +306,7 @@ impl Window {
         self.stack.set_visible_child_name(LIBRARY);
     }
 
-    /// Dunkelmodus und Sperre. Die Knöpfe dazu finden sie über ihren Namen.
+    /// Dunkelmodus, halbe Seiten und Sperre. Die Knöpfe dazu finden sie über ihren Namen.
     fn add_switches(self: &Rc<Self>) {
         let state = self.state.get();
         self.add_switch("dark", state.dark, |this, dark| {
@@ -239,6 +319,13 @@ impl Window {
             this.tools.set_dark(dark);
             this.save_state(State {
                 dark,
+                ..this.state.get()
+            });
+        });
+        self.add_switch("halves", state.halves, |this, halves| {
+            this.view.set_halves(halves);
+            this.save_state(State {
+                halves,
                 ..this.state.get()
             });
         });
@@ -372,6 +459,7 @@ impl Window {
                         let title = path.file_stem().unwrap_or_default().to_string_lossy();
                         let track = Track {
                             title: title.into_owned(),
+                            info: String::new(),
                             source: Source { path, id: None },
                             order: page_order::plain(pages),
                             entry: None,
@@ -398,11 +486,13 @@ impl Window {
         // Eine nur geöffnete Datei hat keinen Platz für Anmerkungen.
         let writable = tracks.iter().all(|track| track.source.id.is_some());
         self.tools.widget().set_visible(writable);
+        self.share.set_visible(writable);
         let (playing, sources) = tracks
             .into_iter()
             .map(|track| {
                 let playing = Playing {
                     title: track.title,
+                    info: track.info,
                     song: track.source.id,
                     entry: track.entry,
                 };
@@ -410,6 +500,7 @@ impl Window {
             })
             .unzip();
         self.playing.replace(playing);
+        self.informed.set(None);
         self.view.open(sources, navigation);
         self.show_bars(true);
         self.stack.set_visible_child_name(SCORE);
@@ -420,6 +511,7 @@ impl Window {
 
     fn close_score(&self) {
         self.view.close();
+        self.stop_informing();
         self.remember_place();
         self.stack.set_visible_child_name(LIBRARY);
         if !self.dev {
@@ -428,9 +520,107 @@ impl Window {
         }
     }
 
+    /// Alle Songs der Setlist. Antippen springt an den Anfang des Songs.
+    fn show_songs(self: &Rc<Self>) {
+        let Some(at) = self.view.navigation().current() else {
+            return;
+        };
+        let list = boxed_list();
+        list.set_selection_mode(gtk::SelectionMode::Single);
+        let scroller = column(&[list.upcast_ref()]);
+        let dialog = list_dialog("Songliste", &scroller);
+        let playing = self.playing.borrow();
+        // Der aktuelle Song steht in der Mitte, damit auch die nächsten zu sehen sind.
+        let middle = (at.song as f64 + 0.5) / playing.len() as f64;
+        scroller.add_tick_callback(move |scroller, _| {
+            let place = scroller.vadjustment();
+            if place.page_size() < 1.0 {
+                // Der Dialog hat noch keine Größe.
+                return glib::ControlFlow::Continue;
+            }
+            place.set_value(middle * place.upper() - place.page_size() / 2.0);
+            glib::ControlFlow::Break
+        });
+        for (index, song) in playing.iter().enumerate() {
+            let row = song_row(&format!("{}. {}", index + 1, song.title), "");
+            row.connect_activated(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                #[weak]
+                dialog,
+                move |_| {
+                    dialog.close();
+                    if this.view.open_song(index) {
+                        this.show_bars(false);
+                    }
+                }
+            ));
+            list.append(&row);
+            if index == at.song {
+                list.select_row(Some(&row));
+                dialog.set_focus(Some(&row));
+            }
+        }
+        dialog.present(Some(&self.window));
+    }
+
     fn show_bars(&self, show: bool) {
         self.bars.set_reveal_top_bars(show);
         self.bars.set_reveal_bottom_bars(show);
+        self.update_info();
+    }
+
+    /// Zeigt nach einem Songwechsel eine Weile die Infos zum neuen Song.
+    fn inform(self: &Rc<Self>) {
+        let Some(at) = self.view.navigation().current() else {
+            return;
+        };
+        self.stop_informing();
+        if self.informed.replace(Some(at.song)) != Some(at.song) {
+            self.info_text
+                .set_label(&self.playing.borrow()[at.song].info);
+            let later = glib::timeout_add_local_once(
+                INFO,
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move || {
+                        // Schon abgelaufen, also nicht mehr abzubrechen.
+                        this.info_timer.take();
+                        this.update_info();
+                    }
+                ),
+            );
+            self.info_timer.replace(Some(later));
+        }
+        self.update_info();
+    }
+
+    fn stop_informing(&self) {
+        if let Some(timer) = self.info_timer.take() {
+            timer.remove();
+        }
+        self.update_info();
+    }
+
+    /// Mit den Leisten sind auch die Infos zu sehen.
+    fn update_info(&self) {
+        let is_wanted = self.bars.reveals_top_bars() || self.info_timer.borrow().is_some();
+        self.info
+            .set_reveal_child(is_wanted && !self.info_text.label().is_empty());
+    }
+
+    /// Schreibt den aktuellen Song samt Anmerkungen in ein PDF.
+    fn share_song(&self) {
+        let Some(at) = self.view.navigation().current() else {
+            return;
+        };
+        let playing = self.playing.borrow();
+        if let Some(id) = playing[at.song].song
+            && let Some(library) = self.library.borrow().as_ref()
+        {
+            library.share_pdf(vec![id], &playing[at.song].title);
+        }
     }
 
     fn update_position(&self) {
@@ -439,13 +629,7 @@ impl Window {
             return;
         };
         let playing = self.playing.borrow();
-        let order = navigation.order();
-        let place = format!("{} von {}", at.index + 1, order.len());
-        let page = if order == page_order::plain(order.len()) {
-            format!("Seite {place}")
-        } else {
-            format!("Seite {} ({place})", order[at.index] + 1)
-        };
+        let page = page_order::place(navigation.order(), navigation.range());
         self.title.set_title(&playing[at.song].title);
         self.title.set_subtitle(&if playing.len() > 1 {
             format!("Song {} von {} · {page}", at.song + 1, playing.len())
@@ -505,8 +689,14 @@ impl Window {
                     gdk::Key::Left | gdk::Key::Page_Up => false,
                     _ => return glib::Propagation::Proceed,
                 };
-                // In der Bibliothek gehören die Tasten den Listen und Textfeldern.
-                if this.view.navigation().current().is_none() {
+                // In der Bibliothek, in Dialogen und Menüs gehören die Tasten den
+                // Listen und Textfeldern.
+                let in_menu = GtkWindowExt::focus(&this.window)
+                    .is_some_and(|focus| focus.ancestor(gtk::Popover::static_type()).is_some());
+                if this.view.navigation().current().is_none()
+                    || this.window.visible_dialog().is_some()
+                    || in_menu
+                {
                     return glib::Propagation::Proceed;
                 }
                 if held.replace(Some(key)) != Some(key) {
