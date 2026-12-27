@@ -1025,6 +1025,12 @@ impl LibraryView {
             .default_response(CONFIRM)
             .close_response(CANCEL)
             .build();
+        // Knöpfe nebeneinander, wo es geht. Gestapelt bleibt bei stark vergrößerter
+        // Anzeige im Querformat kaum Platz für die Felder. Gibt es ab libadwaita 1.6.
+        const WIDE: &str = "prefer-wide-layout";
+        if dialog.find_property(WIDE).is_some() {
+            dialog.set_property(WIDE, true);
+        }
         if let Some(delete) = delete {
             dialog.add_response(DELETE, "Löschen");
             dialog.set_response_appearance(DELETE, adw::ResponseAppearance::Destructive);

@@ -12,10 +12,13 @@ use crate::score_view::ScoreView;
 use crate::stamps::{MOST_LETTERS, Sign, Stamp};
 
 pub struct ToolBar {
-    widget: gtk::Box,
     /// Alles, was bei gesperrtem Zeichnen verschwindet.
     tools: gtk::Box,
+    lock: gtk::ToggleButton,
     undo: gtk::Button,
+    locked: Cell<bool>,
+    /// Anmerkungen lassen sich speichern.
+    writable: Cell<bool>,
 }
 
 /// Was die Knöpfe zusammen einstellen.
@@ -163,26 +166,40 @@ impl ToolBar {
         });
         tools.append(&undo);
 
-        let widget = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        widget.append(&tools);
-        widget.append(&switch_button(
-            "changes-prevent-symbolic",
-            "Zeichnen sperren",
-            "win.locked",
-        ));
+        let lock = switch_button("changes-prevent-symbolic", "Zeichnen sperren", "win.locked");
         Self {
-            widget,
             tools,
+            lock,
             undo,
+            locked: Cell::new(false),
+            writable: Cell::new(true),
         }
     }
 
-    pub fn widget(&self) -> &gtk::Box {
-        &self.widget
+    /// Alle Werkzeuge, solange das Zeichnen nicht gesperrt ist.
+    pub fn tools(&self) -> &gtk::Box {
+        &self.tools
+    }
+
+    /// Das Schloss. Es bleibt an seinem Platz, auch wenn die Werkzeuge verschwinden.
+    pub fn lock(&self) -> &gtk::ToggleButton {
+        &self.lock
     }
 
     pub fn set_locked(&self, locked: bool) {
-        self.tools.set_visible(!locked);
+        self.locked.set(locked);
+        self.show();
+    }
+
+    pub fn set_writable(&self, writable: bool) {
+        self.writable.set(writable);
+        self.show();
+    }
+
+    fn show(&self) {
+        self.lock.set_visible(self.writable.get());
+        self.tools
+            .set_visible(self.writable.get() && !self.locked.get());
     }
 
     /// Zeigt die Farben so, wie sie auf den Noten aussehen.

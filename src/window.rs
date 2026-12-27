@@ -22,6 +22,12 @@ use crate::touch;
 
 const LIBRARY: &str = "library";
 const SCORE: &str = "score";
+/// Bis zu dieser Breite bekommen die Werkzeuge eine eigene Zeile. Bei stark
+/// vergrößerter Anzeige wäre die Leiste sonst breiter als der Bildschirm.
+const NARROW: f64 = 900.0;
+/// Kleiner wird das Fenster nicht. Bei der größten Skalierung bleiben auf dem
+/// Tablet im Hochformat 512 Punkte Breite, im Querformat 480 Punkte Höhe.
+const SMALLEST: (i32, i32) = (480, 400);
 /// So lange bleiben die Infos zu einem Song nach dem Aufschlagen stehen.
 const INFO: Duration = Duration::from_secs(8);
 /// So lange nach dem Blättern wird die Seite gemerkt. Schnelles Blättern soll
@@ -94,7 +100,8 @@ impl Window {
         items.append(&share);
         header.pack_end(&menu);
         header.pack_end(&dark_button());
-        header.pack_end(tools.widget());
+        header.pack_end(tools.lock());
+        header.pack_end(tools.tools());
 
         let previous = song_button("Voriger Song");
         let next = song_button("Nächster Song");
@@ -140,7 +147,9 @@ impl Window {
             .top_bar_style(adw::ToolbarStyle::Raised)
             .bottom_bar_style(adw::ToolbarStyle::Raised)
             .build();
+        let tool_row = gtk::Box::builder().halign(gtk::Align::Center).build();
         bars.add_top_bar(&header);
+        bars.add_top_bar(&tool_row);
         bars.add_bottom_bar(&songs);
         bars.bind_property("top-bar-height", &info, "margin-top")
             .transform_to(|_, height: i32| Some(height + 12))
@@ -156,8 +165,42 @@ impl Window {
             .title("Noten")
             .default_width(800)
             .default_height(1100)
+            .width_request(SMALLEST.0)
+            .height_request(SMALLEST.1)
             .content(&toasts)
             .build();
+        let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            NARROW,
+            adw::LengthUnit::Sp,
+        ));
+        narrow.connect_apply(glib::clone!(
+            #[weak]
+            header,
+            #[weak]
+            tool_row,
+            #[weak(rename_to = tools)]
+            tools.tools(),
+            move |_| {
+                header.remove(&tools);
+                tools.set_margin_bottom(3);
+                tool_row.append(&tools);
+            }
+        ));
+        narrow.connect_unapply(glib::clone!(
+            #[weak]
+            header,
+            #[weak]
+            tool_row,
+            #[weak(rename_to = tools)]
+            tools.tools(),
+            move |_| {
+                tool_row.remove(&tools);
+                tools.set_margin_bottom(0);
+                header.pack_end(&tools);
+            }
+        ));
+        window.add_breakpoint(narrow);
 
         let this = Rc::new(Self {
             window,
@@ -485,7 +528,7 @@ impl Window {
         self.songs.set_visible(tracks.len() > 1);
         // Eine nur geöffnete Datei hat keinen Platz für Anmerkungen.
         let writable = tracks.iter().all(|track| track.source.id.is_some());
-        self.tools.widget().set_visible(writable);
+        self.tools.set_writable(writable);
         self.share.set_visible(writable);
         let (playing, sources) = tracks
             .into_iter()
