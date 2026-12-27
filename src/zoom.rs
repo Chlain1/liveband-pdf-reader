@@ -12,7 +12,7 @@ const SNAP: f64 = 1.1;
 pub struct Placement {
     pub left: f64,
     pub top: f64,
-    /// Vergrößerung gegenüber der ganzen Seite in der Anzeigefläche.
+    /// Vergrößerung gegenüber der Seite ohne Zoom.
     pub fit: f64,
 }
 
@@ -40,7 +40,7 @@ impl Zoom {
         self.steps > Crop::UNIT
     }
 
-    /// `page` ist die Größe der ganzen Seite in der Anzeigefläche.
+    /// `page` ist die Größe der ganzen Seite ohne Zoom, samt weißem Rand.
     pub fn placement(self, page: (f64, f64), viewport: Viewport) -> Placement {
         let fit = f64::from(self.steps) / f64::from(Crop::UNIT);
         // Ganze Pixel, damit die Seite scharf bleibt.

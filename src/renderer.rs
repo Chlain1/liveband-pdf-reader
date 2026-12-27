@@ -2,6 +2,7 @@
 //!
 //! Poppler-Objekte verlassen diesen Thread nicht, nur fertige Pixel.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -9,11 +10,15 @@ use std::time::{Duration, Instant};
 
 use gtk::{cairo, gio, glib, prelude::*};
 
+use crate::annotations::{Area, resolution};
 use crate::dark;
+use crate::margins::{self, Part};
 use crate::navigation::Position;
 
 /// So viele PDFs bleiben offen: der aktuelle und der nächste Song.
 const OPEN_DOCUMENTS: usize = 2;
+/// Längste Kante des Probebilds, auf dem die Ränder gesucht werden.
+const SAMPLE: f64 = 600.0;
 
 /// Verfügbare Fläche in Gerätepixeln.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -22,7 +27,7 @@ pub struct Viewport {
     pub height: i32,
 }
 
-/// Ausschnitt einer vergrößerten Seite, so groß wie die Anzeigefläche.
+/// Ausschnitt einer weiter vergrößerten Seite, so groß wie die Anzeigefläche.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Crop {
     /// Vergrößerung in Schritten von 1/`UNIT`.
@@ -40,8 +45,10 @@ impl Crop {
 pub struct PageKey {
     pub position: Position,
     pub viewport: Viewport,
-    /// `None`: die ganze Seite.
+    /// `None`: die Seite ohne ihre weißen Ränder.
     pub crop: Option<Crop>,
+    /// Beschriftete Fläche in Maskenpixeln. Sie bleibt auch im Rand sichtbar.
+    pub written: Option<Area>,
     /// Helle Noten auf schwarzem Grund.
     pub dark: bool,
 }
@@ -56,8 +63,9 @@ pub struct PageImage {
     pub size: (f64, f64),
     /// Pixel je Punkt.
     pub scale: f64,
-    /// Linke obere Ecke des Ausschnitts in Pixeln, `(0, 0)` bei ganzen Seiten.
+    /// Linke obere Ecke des Bilds in Pixeln der ganzen Seite.
     pub origin: (usize, usize),
+    pub written: Option<Area>,
     pub dark: bool,
 }
 
@@ -136,6 +144,8 @@ fn run(songs: Vec<PathBuf>, inbox: &Receiver<Vec<PageKey>>, notify: impl Fn(Even
         songs,
         open: Vec::new(),
     };
+    // Die Ränder jeder Seite müssen nur einmal gesucht werden.
+    let mut trimmed = HashMap::new();
     let mut order: Vec<PageKey> = Vec::new();
     loop {
         if order.is_empty() {
@@ -155,7 +165,7 @@ fn run(songs: Vec<PathBuf>, inbox: &Receiver<Vec<PageKey>>, notify: impl Fn(Even
         let start = Instant::now();
         let result = documents
             .get(key.position.song)
-            .and_then(|document| render(document, key));
+            .and_then(|document| render(document, key, &mut trimmed));
 
         // Kam währenddessen eine neue Bestellung, zählt die fertige Seite mit.
         if !take_latest(inbox, &mut order) {
@@ -185,16 +195,32 @@ fn take_latest(inbox: &Receiver<Vec<PageKey>>, order: &mut Vec<PageKey>) -> bool
     }
 }
 
-fn render(document: &poppler::Document, key: PageKey) -> Result<PageImage, String> {
+fn render(
+    document: &poppler::Document,
+    key: PageKey,
+    trimmed: &mut HashMap<Position, Part>,
+) -> Result<PageImage, String> {
     let page = i32::try_from(key.position.page)
         .ok()
         .filter(|index| *index < document.n_pages())
         .and_then(|index| document.page(index))
         .ok_or("Seite nicht lesbar")?;
-    let (page_width, page_height) = page.size();
-    let (mut width, mut height, mut scale) =
-        fit(page_width, page_height, key.viewport).ok_or("Ungültige Seitengröße")?;
-    let mut origin = (0, 0);
+    let size = page.size();
+    let trimmed = match trimmed.get(&key.position) {
+        Some(trimmed) => *trimmed,
+        None => {
+            let found = trim(&page, size)?;
+            trimmed.insert(key.position, found);
+            found
+        }
+    };
+    let written = key
+        .written
+        .map(|area| Part::from_pixels(area, resolution(size)));
+    let view =
+        margins::view(size, trimmed, written, key.viewport).ok_or("Ungültige Seitengröße")?;
+    let (mut width, mut height, mut scale) = (view.width, view.height, view.scale);
+    let mut origin = (view.left as usize, view.top as usize);
     if let Some(crop) = key.crop {
         scale *= f64::from(crop.zoom) / f64::from(Crop::UNIT);
         let visible = |page: f64, start: i32, space: i32| {
@@ -202,25 +228,12 @@ fn render(document: &poppler::Document, key: PageKey) -> Result<PageImage, Strin
                 .filter(|rest| *rest > 0 && start >= 0)
                 .map(|rest| rest.min(space))
         };
-        width = visible(page_width, crop.left, key.viewport.width).ok_or("Leerer Ausschnitt")?;
-        height = visible(page_height, crop.top, key.viewport.height).ok_or("Leerer Ausschnitt")?;
+        width = visible(size.0, crop.left, key.viewport.width).ok_or("Leerer Ausschnitt")?;
+        height = visible(size.1, crop.top, key.viewport.height).ok_or("Leerer Ausschnitt")?;
         origin = (crop.left as usize, crop.top as usize);
     }
 
-    // Mit Deckkraft, obwohl sie überall voll ist: Ohne sie wandelt GTK die Seite
-    // bei jedem Bild um, und Schreiben kostet ein Vielfaches.
-    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)
-        .map_err(|e| e.to_string())?;
-    {
-        let cr = cairo::Context::new(&surface).map_err(|e| e.to_string())?;
-        cr.set_source_rgb(1.0, 1.0, 1.0);
-        cr.paint().map_err(|e| e.to_string())?;
-        cr.translate(-(origin.0 as f64), -(origin.1 as f64));
-        cr.scale(scale, scale);
-        page.render(&cr);
-        cr.status().map_err(|e| e.to_string())?;
-    }
-
+    let mut surface = paint(&page, (width, height), scale, origin)?;
     if key.dark {
         dark::swap_all(&mut surface.data().map_err(|e| e.to_string())?);
     }
@@ -231,23 +244,55 @@ fn render(document: &poppler::Document, key: PageKey) -> Result<PageImage, Strin
         height,
         stride,
         data: glib::Bytes::from_owned(data),
-        size: (page_width, page_height),
+        size,
         scale,
         origin,
+        written: key.written,
         dark: key.dark,
     })
 }
 
-/// Größte Bildgröße mit dem Seitenverhältnis der Seite, die in die Fläche passt.
-fn fit(page_width: f64, page_height: f64, viewport: Viewport) -> Option<(i32, i32, f64)> {
-    if !(page_width > 0.0 && page_height > 0.0 && viewport.width > 0 && viewport.height > 0) {
-        return None;
-    }
-    let (max_width, max_height) = (f64::from(viewport.width), f64::from(viewport.height));
-    let scale = (max_width / page_width).min(max_height / page_height);
-    let width = (page_width * scale).round().clamp(1.0, max_width) as i32;
-    let height = (page_height * scale).round().clamp(1.0, max_height) as i32;
-    Some((width, height, scale))
+/// Malt die Seite ab der Ecke `origin` auf weißen Grund.
+fn paint(
+    page: &poppler::Page,
+    (width, height): (i32, i32),
+    scale: f64,
+    origin: (usize, usize),
+) -> Result<cairo::ImageSurface, String> {
+    // Mit Deckkraft, obwohl sie überall voll ist: Ohne sie wandelt GTK die Seite
+    // bei jedem Bild um, und Schreiben kostet ein Vielfaches.
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)
+        .map_err(|e| e.to_string())?;
+    let cr = cairo::Context::new(&surface).map_err(|e| e.to_string())?;
+    cr.set_source_rgb(1.0, 1.0, 1.0);
+    cr.paint().map_err(|e| e.to_string())?;
+    cr.translate(-(origin.0 as f64), -(origin.1 as f64));
+    cr.scale(scale, scale);
+    page.render(&cr);
+    cr.status().map_err(|e| e.to_string())?;
+    drop(cr);
+    Ok(surface)
+}
+
+/// Die Seite ohne ihre weißen Ränder.
+fn trim(page: &poppler::Page, size: (f64, f64)) -> Result<Part, String> {
+    let scale = SAMPLE / size.0.max(size.1);
+    let pixels = |length: f64| (length * scale).ceil().max(1.0) as i32;
+    let (width, height) = (pixels(size.0), pixels(size.1));
+    let mut surface = paint(page, (width, height), scale, (0, 0))?;
+    let data = surface.data().map_err(|e| e.to_string())?;
+    let gray: Vec<u8> = data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|[blue, green, red, _]| {
+            ((u16::from(*blue) + 2 * u16::from(*green) + u16::from(*red)) / 4) as u8
+        })
+        .collect();
+    let content = margins::content(&gray, width as usize);
+    Ok(content.map_or(Part::whole(size), |content| {
+        margins::trim(size, Part::from_pixels(content, scale))
+    }))
 }
 
 #[cfg(test)]
@@ -280,6 +325,7 @@ mod tests {
                 height: 100,
             },
             crop: None,
+            written: None,
             dark: false,
         }
     }
@@ -293,15 +339,55 @@ mod tests {
     }
 
     #[test]
-    fn fits_page_into_viewport() {
-        let viewport = Viewport {
-            width: 1600,
-            height: 1000,
+    fn white_margins_are_trimmed() {
+        // Ein graues Feld mit 40 Punkt Rand auf 200 × 400 Punkt.
+        let path =
+            std::env::temp_dir().join(format!("liveband-test-{}-margins.pdf", std::process::id()));
+        let surface = cairo::PdfSurface::new(200.0, 400.0, &path).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        cr.set_source_rgb(0.4, 0.4, 0.4);
+        cr.rectangle(40.0, 40.0, 120.0, 320.0);
+        cr.fill().unwrap();
+        surface.finish();
+
+        let (renderer, events) = start(vec![path.clone()]);
+        let wide = PageKey {
+            viewport: Viewport {
+                width: 400,
+                height: 1000,
+            },
+            ..key(0, 0)
         };
-        assert_eq!(fit(100.0, 200.0, viewport), Some((500, 1000, 5.0)));
-        assert_eq!(fit(400.0, 100.0, viewport), Some((1600, 400, 4.0)));
-        assert_eq!(fit(0.0, 100.0, viewport), None);
-        assert_eq!(fit(100.0, 100.0, Viewport::default()), None);
+        // Zusätzlich eine Anmerkung im linken Rand, 4 Maskenpixel sind ein Punkt.
+        let written = PageKey {
+            written: Some(Area {
+                left: 0,
+                top: 800,
+                right: 40,
+                bottom: 840,
+            }),
+            ..wide
+        };
+        renderer.request(vec![wide, written]);
+        let mut scales = Vec::new();
+        for key in [wide, written] {
+            let Ok(Event::Rendered { image, .. }) = events.recv_timeout(TIMEOUT) else {
+                panic!("Seite fehlt");
+            };
+            // Die Kanten des Felds liegen dort, wo Maßstab und Lage es sagen.
+            let gray = |x: f64| {
+                let x = (x * image.scale) as usize - image.origin.0;
+                image.data[500 * image.stride + x * 4]
+            };
+            assert_eq!([gray(38.0), gray(42.0)], [255, 102]);
+            assert_eq!([gray(158.0), gray(162.0)], [102, 255]);
+            assert_eq!(image.origin.0 == 0, key.written.is_some());
+            scales.push(image.scale);
+        }
+        let whole = 2.0;
+        assert!(scales[0] > 1.15 * whole, "{scales:?}");
+        assert!((whole..scales[0]).contains(&scales[1]), "{scales:?}");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

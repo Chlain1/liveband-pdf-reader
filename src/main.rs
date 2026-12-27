@@ -4,6 +4,7 @@ mod contact;
 mod dark;
 mod library;
 mod library_view;
+mod margins;
 mod navigation;
 mod page_cache;
 mod renderer;

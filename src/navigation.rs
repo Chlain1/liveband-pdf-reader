@@ -1,6 +1,6 @@
 //! Position in einer Folge von Songs. Bewusst ohne GTK, damit sie testbar bleibt.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Position {
     pub song: usize,
     pub page: usize,

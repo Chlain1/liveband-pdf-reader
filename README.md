@@ -49,6 +49,9 @@ Auf anderen Distributionen genügt `cargo build --release`. Nötig sind Rust ab
 In der oberen Leiste stehen vier Farben, Textmarker, Radierer, Stiftstärke und
 Rückgängig (10 Schritte). Anmerkungen speichert die App von selbst.
 
+Weiße Ränder schneidet die App beim Anzeigen ab, damit die Noten größer sind.
+Anmerkungen im Rand bleiben sichtbar. Um dort zu schreiben, vorher vergrößern.
+
 - **Schloss:** sperrt das Zeichnen, damit auf der Bühne nichts passiert.
 - **Mond:** Dunkelmodus mit hellen Noten auf Schwarz.
 

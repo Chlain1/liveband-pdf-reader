@@ -1,14 +1,14 @@
 //! Widget, das eine Notenseite so groß wie möglich zeigt und beschreiben lässt.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
 use gtk::{gdk, glib, glib::translate::IntoGlib, graphene, prelude::*, subclass::prelude::*};
 
-use crate::annotations::{Area, Change, Pixels, Sheet, Tool, resolution};
+use crate::annotations::{Area, Change, Key, Pixels, Sheet, Tool, resolution, written};
 use crate::contact::{Contact, Step};
 use crate::library::Library;
 use crate::navigation::{Navigation, Position};
@@ -160,7 +160,7 @@ impl Spot {
 /// Was gerade zu sehen ist.
 struct Shown {
     position: Position,
-    /// Die ganze Seite. Vergrößert ist sie unscharf.
+    /// Die Seite ohne ihre weißen Ränder. Vergrößert ist sie unscharf.
     page: Picture,
     /// Der vergrößerte Ausschnitt in voller Schärfe.
     detail: Option<(PageKey, Picture)>,
@@ -179,13 +179,23 @@ impl Shown {
         let exact = width == max_width || height == max_height;
         let fit = (max_width / width).min(max_height / height);
         let fit = if exact && fit >= 1.0 { 1.0 } else { fit };
-        let scale = image.scale * fit;
-        let place = self
-            .zoom
-            .placement((image.size.0 * scale, image.size.1 * scale), viewport);
+        if self.zoom.is_active() {
+            // Vergrößert lässt sich die ganze Seite verschieben, auch zum Rand.
+            let scale = image.scale * fit;
+            let size = (image.size.0 * scale, image.size.1 * scale);
+            let place = self.zoom.placement(size, viewport);
+            return Placement {
+                fit: place.fit * fit,
+                ..place
+            };
+        }
+        let start = |space: f64, length: f64, origin: usize| {
+            ((space - length * fit) / 2.0).floor() - origin as f64 * fit
+        };
         Placement {
-            fit: place.fit * fit,
-            ..place
+            left: start(max_width, width, image.origin.0),
+            top: start(max_height, height, image.origin.1),
+            fit,
         }
     }
 
@@ -200,6 +210,7 @@ impl Shown {
             position: self.position,
             viewport,
             crop: Some(self.zoom.crop(size, viewport)?),
+            written: image.written,
             dark,
         })
     }
@@ -244,6 +255,7 @@ impl Shown {
 }
 
 type Listener = Box<dyn Fn(Notice)>;
+type Tiles = Vec<(Key, Vec<u8>)>;
 
 #[derive(Default)]
 pub struct Inner {
@@ -255,6 +267,9 @@ pub struct Inner {
     /// Bleibt stehen, bis die neue Seite fertig ist.
     shown: RefCell<Option<Shown>>,
     library: RefCell<Option<Rc<RefCell<Library>>>>,
+    /// Beschriftete Fläche der gewünschten Seiten. Gilt, bis sie neu aufgeschlagen
+    /// werden, damit sich die Seite beim Schreiben nicht bewegt.
+    written: RefCell<HashMap<Position, Option<Area>>>,
     /// Kennungen der Songs in der Bibliothek.
     ids: RefCell<Vec<Option<i64>>>,
     /// Setzt die Werkzeugleiste.
@@ -528,9 +543,14 @@ impl ScoreView {
     pub fn release_page(&self) {
         if let Some(shown) = self.imp().shown.borrow_mut().as_mut() {
             shown.grabbed = None;
+            let was_zoomed = shown.zoom.is_active();
             shown.zoom = shown.zoom.settled();
             if !shown.zoom.is_active() {
                 shown.detail = None;
+                if was_zoomed {
+                    // Vergrößert lässt sich auch der Rand beschriften.
+                    self.imp().written.borrow_mut().remove(&shown.position);
+                }
             }
         }
         self.queue_draw();
@@ -575,6 +595,13 @@ impl ScoreView {
             let Some(ink) = &shown.ink else {
                 return;
             };
+            // Kommt die Seite in der Setlist gleich noch einmal, gilt dort das Neue.
+            let ids = imp.ids.borrow();
+            imp.written.borrow_mut().retain(|position, _| {
+                *position == shown.position
+                    || position.page != shown.position.page
+                    || ids.get(position.song) != Some(&Some(ink.song))
+            });
             library
                 .borrow_mut()
                 .save_annotations(ink.song, shown.position.page, changes)
@@ -596,6 +623,15 @@ impl ScoreView {
 
     /// Anmerkungen einer Seite. `None`, wenn der Song nicht in der Bibliothek ist.
     fn load_ink(&self, position: Position, page: &PageImage) -> Result<Option<Ink>, String> {
+        let Some((song, stored)) = self.stored(position)? else {
+            return Ok(None);
+        };
+        let sheet = Sheet::new(page.size, stored)?;
+        Ok(Some(Ink { song, sheet }))
+    }
+
+    /// Kennung des Songs und gespeicherte Kacheln der Seite.
+    fn stored(&self, position: Position) -> Result<Option<(i64, Tiles)>, String> {
         let imp = self.imp();
         let song = imp.ids.borrow().get(position.song).copied().flatten();
         let library = imp.library.borrow();
@@ -603,8 +639,16 @@ impl ScoreView {
             return Ok(None);
         };
         let stored = library.borrow().annotations(song, position.page)?;
-        let sheet = Sheet::new(page.size, stored)?;
-        Ok(Some(Ink { song, sheet }))
+        Ok(Some((song, stored)))
+    }
+
+    fn written(&self, position: Position) -> Option<Area> {
+        let mut known = self.imp().written.borrow_mut();
+        *known.entry(position).or_insert_with(|| {
+            // Fehler meldet schon das Anzeigen der Anmerkungen.
+            let (_, stored) = self.stored(position).ok()??;
+            written(&stored).ok()?
+        })
     }
 
     pub fn set_listener(&self, listener: impl Fn(Notice) + 'static) {
@@ -647,6 +691,7 @@ impl ScoreView {
         imp.renderer.replace(None);
         imp.navigation.replace(Navigation::default());
         imp.cache.borrow_mut().clear();
+        imp.written.borrow_mut().clear();
         imp.shown.replace(None);
         self.queue_draw();
     }
@@ -741,6 +786,7 @@ impl ScoreView {
                 position,
                 viewport,
                 crop: None,
+                written: self.written(position),
                 dark,
             })
             .collect()
@@ -761,6 +807,9 @@ impl ScoreView {
         if wanted.is_empty() {
             return;
         }
+        imp.written
+            .borrow_mut()
+            .retain(|position, _| wanted.iter().any(|key| key.position == *position));
         let mut missing = {
             let mut cache = imp.cache.borrow_mut();
             cache.retain_pages(&wanted);
@@ -846,6 +895,7 @@ impl ScoreView {
         };
         if self.imp().viewport.replace(viewport) != viewport {
             // Gedreht passt der alte Ausschnitt nicht mehr.
+            self.imp().written.borrow_mut().clear();
             if let Some(shown) = self.imp().shown.borrow_mut().as_mut() {
                 shown.zoom = Zoom::default();
                 shown.detail = None;

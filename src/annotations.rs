@@ -145,7 +145,7 @@ impl Area {
         (both.left < both.right && both.top < both.bottom).then_some(both)
     }
 
-    fn union(self, other: Self) -> Self {
+    pub fn union(self, other: Self) -> Self {
         Self {
             left: self.left.min(other.left),
             top: self.top.min(other.top),
@@ -221,6 +221,30 @@ pub struct Pixels<'a> {
 /// Maskenpixel je Punkt für eine Seite dieser Größe.
 pub fn resolution((width, height): (f64, f64)) -> f64 {
     LONGEST_EDGE / width.max(height)
+}
+
+/// Rechteck um alle gespeicherten Anmerkungen einer Seite, in Maskenpixeln.
+pub fn written(stored: &[(Key, Vec<u8>)]) -> Result<Option<Area>, String> {
+    let mut written = None;
+    for (key, mask) in stored {
+        let place = Area::tile(key.x, key.y);
+        let tile = unpack(mask)?;
+        for (y, row) in tile.as_chunks::<TILE>().0.iter().enumerate() {
+            let is_ink = |alpha: &u8| *alpha > 127;
+            if let Some(first) = row.iter().position(is_ink)
+                && let Some(last) = row.iter().rposition(is_ink)
+            {
+                let line = Area {
+                    left: place.left + first,
+                    top: place.top + y,
+                    right: place.left + last + 1,
+                    bottom: place.top + y + 1,
+                };
+                written = join(written, Some(line));
+            }
+        }
+    }
+    Ok(written)
 }
 
 impl Sheet {
@@ -773,6 +797,23 @@ mod tests {
             let width = dark.iter().map(|dark| f64::from(*dark)).sum::<f64>() / 255.0;
             assert!((width - 4.0 * zoom).abs() < 0.25, "Zoom {zoom}: {width}");
         }
+    }
+
+    #[test]
+    fn finds_what_is_written() {
+        assert_eq!(written(&[]), Ok(None));
+        let mut sheet = sheet();
+        // Über mehrere Kacheln und in zwei Farben.
+        let mut changes = draw(&mut sheet, RED, &[(100.0, 300.0), (700.0, 300.0)]);
+        changes.extend(draw(&mut sheet, Tool::Marker, &[(400.0, 900.0)]));
+        let stored: Vec<_> = changes
+            .into_iter()
+            .filter_map(|change| Some((change.key, change.mask?)))
+            .collect();
+        let area = written(&stored).unwrap().unwrap();
+        let near = |is: usize, should: usize| is.abs_diff(should) <= 1;
+        assert!(near(area.left, 98) && near(area.right, 702), "{area:?}");
+        assert!(near(area.top, 298) && near(area.bottom, 913), "{area:?}");
     }
 
     #[test]
