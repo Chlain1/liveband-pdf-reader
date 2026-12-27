@@ -6,7 +6,9 @@ mod page_cache;
 mod renderer;
 mod score_view;
 mod tool_bar;
+mod touch;
 mod window;
+mod zoom;
 
 use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;

@@ -21,13 +21,29 @@ pub struct Viewport {
     pub height: i32,
 }
 
+/// Ausschnitt einer vergrößerten Seite, so groß wie die Anzeigefläche.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Crop {
+    /// Vergrößerung in Schritten von 1/`UNIT`.
+    pub zoom: i32,
+    /// Linke obere Ecke in Pixeln der vergrößerten Seite.
+    pub left: i32,
+    pub top: i32,
+}
+
+impl Crop {
+    pub const UNIT: i32 = 1024;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageKey {
     pub position: Position,
     pub viewport: Viewport,
+    /// `None`: die ganze Seite.
+    pub crop: Option<Crop>,
 }
 
-/// Fertige Seite im Format BGRA, 4 Byte je Pixel, überall deckend.
+/// Fertige Seite oder ein Ausschnitt davon im Format BGRA, 4 Byte je Pixel, überall deckend.
 pub struct PageImage {
     pub width: i32,
     pub height: i32,
@@ -37,6 +53,8 @@ pub struct PageImage {
     pub size: (f64, f64),
     /// Pixel je Punkt.
     pub scale: f64,
+    /// Linke obere Ecke des Ausschnitts in Pixeln, `(0, 0)` bei ganzen Seiten.
+    pub origin: (usize, usize),
 }
 
 pub enum Event {
@@ -170,8 +188,20 @@ fn render(document: &poppler::Document, key: PageKey) -> Result<PageImage, Strin
         .and_then(|index| document.page(index))
         .ok_or("Seite nicht lesbar")?;
     let (page_width, page_height) = page.size();
-    let (width, height, scale) =
+    let (mut width, mut height, mut scale) =
         fit(page_width, page_height, key.viewport).ok_or("Ungültige Seitengröße")?;
+    let mut origin = (0, 0);
+    if let Some(crop) = key.crop {
+        scale *= f64::from(crop.zoom) / f64::from(Crop::UNIT);
+        let visible = |page: f64, start: i32, space: i32| {
+            Some((page * scale).round() as i32 - start)
+                .filter(|rest| *rest > 0 && start >= 0)
+                .map(|rest| rest.min(space))
+        };
+        width = visible(page_width, crop.left, key.viewport.width).ok_or("Leerer Ausschnitt")?;
+        height = visible(page_height, crop.top, key.viewport.height).ok_or("Leerer Ausschnitt")?;
+        origin = (crop.left as usize, crop.top as usize);
+    }
 
     // Mit Deckkraft, obwohl sie überall voll ist: Ohne sie wandelt GTK die Seite
     // bei jedem Bild um, und Schreiben kostet ein Vielfaches.
@@ -181,6 +211,7 @@ fn render(document: &poppler::Document, key: PageKey) -> Result<PageImage, Strin
         let cr = cairo::Context::new(&surface).map_err(|e| e.to_string())?;
         cr.set_source_rgb(1.0, 1.0, 1.0);
         cr.paint().map_err(|e| e.to_string())?;
+        cr.translate(-(origin.0 as f64), -(origin.1 as f64));
         cr.scale(scale, scale);
         page.render(&cr);
         cr.status().map_err(|e| e.to_string())?;
@@ -195,6 +226,7 @@ fn render(document: &poppler::Document, key: PageKey) -> Result<PageImage, Strin
         data: glib::Bytes::from_owned(data),
         size: (page_width, page_height),
         scale,
+        origin,
     })
 }
 
@@ -239,6 +271,7 @@ mod tests {
                 width: 100,
                 height: 100,
             },
+            crop: None,
         }
     }
 
@@ -287,6 +320,46 @@ mod tests {
         for song in songs {
             std::fs::remove_file(song).unwrap();
         }
+    }
+
+    #[test]
+    fn crop_shows_the_right_part() {
+        // Links weiß, rechts schwarz, Grenze in der Mitte der 200 Punkt.
+        let path =
+            std::env::temp_dir().join(format!("liveband-test-{}-crop.pdf", std::process::id()));
+        let surface = cairo::PdfSurface::new(200.0, 400.0, &path).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        cr.rectangle(100.0, 0.0, 100.0, 400.0);
+        cr.fill().unwrap();
+        surface.finish();
+
+        // Vierfach vergrößert ist die Seite 200×400 Pixel groß.
+        let (renderer, events) = start(vec![path.clone()]);
+        let crop = |left, top| PageKey {
+            crop: Some(Crop {
+                zoom: 4 * Crop::UNIT,
+                left,
+                top,
+            }),
+            ..key(0, 0)
+        };
+        renderer.request(vec![crop(40, 0), crop(150, 330), crop(200, 0)]);
+        let Ok(Event::Rendered { image, .. }) = events.recv_timeout(TIMEOUT) else {
+            panic!("Ausschnitt fehlt");
+        };
+        assert_eq!((image.width, image.height), (100, 100));
+        assert_eq!((image.origin, image.scale), ((40, 0), 1.0));
+        assert_eq!((image.data[59 * 4], image.data[60 * 4]), (255, 0));
+        // Am Rand endet der Ausschnitt mit der Seite, dahinter gibt es keinen.
+        let Ok(Event::Rendered { image, .. }) = events.recv_timeout(TIMEOUT) else {
+            panic!("Ausschnitt am Rand fehlt");
+        };
+        assert_eq!((image.width, image.height), (50, 70));
+        assert!(matches!(
+            events.recv_timeout(TIMEOUT),
+            Ok(Event::RenderFailed { .. })
+        ));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

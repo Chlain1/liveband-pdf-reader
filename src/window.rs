@@ -13,13 +13,10 @@ use crate::navigation::Navigation;
 use crate::renderer;
 use crate::score_view::{Notice, ScoreView, Source};
 use crate::tool_bar::ToolBar;
+use crate::touch;
 
 const LIBRARY: &str = "library";
 const SCORE: &str = "score";
-/// So weit muss ein Finger zum Blättern wischen.
-const SWIPE: f64 = 60.0;
-/// So weit darf er sich beim Tippen bewegen.
-const TAP: f64 = 16.0;
 
 pub struct Window {
     window: adw::ApplicationWindow,
@@ -138,8 +135,21 @@ impl Window {
                 glib::Propagation::Proceed
             }
         ));
-        this.add_tap();
-        this.add_swipe();
+        // Tippen blendet die Leisten ein und aus, Wischen blättert.
+        touch::connect(
+            &this.view,
+            dev,
+            glib::clone!(
+                #[weak]
+                this,
+                move || this.show_bars(!this.bars.reveals_top_bars())
+            ),
+            glib::clone!(
+                #[weak]
+                this,
+                move |forward| this.turn(forward)
+            ),
+        );
         this.add_keys();
         this
     }
@@ -282,47 +292,6 @@ impl Window {
         }
     }
 
-    /// Tippen auf die Noten blendet die Leisten ein und aus.
-    fn add_tap(self: &Rc<Self>) {
-        let tap = gtk::GestureClick::new();
-        if self.dev {
-            // Links zeichnet die Maus.
-            tap.set_button(gdk::BUTTON_SECONDARY);
-        }
-        tap.connect_released(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |tap, _, _, _| {
-                // Der Stift zeichnet nur.
-                let pen = tap.current_event().and_then(|event| event.device_tool());
-                if pen.is_none() {
-                    this.show_bars(!this.bars.reveals_top_bars());
-                }
-            }
-        ));
-        self.view.add_controller(tap);
-    }
-
-    /// Wischen mit dem Finger blättert.
-    fn add_swipe(self: &Rc<Self>) {
-        let swipe = gtk::GestureDrag::new();
-        swipe.set_touch_only(true);
-        swipe.connect_drag_update(|swipe, x, y| {
-            if x.hypot(y) > TAP {
-                // Damit es nicht zugleich als Tippen zählt.
-                swipe.set_state(gtk::EventSequenceState::Claimed);
-            }
-        });
-        swipe.connect_drag_end(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |_, x, y| if is_swipe(x, y) {
-                this.turn(x < 0.0);
-            }
-        ));
-        self.view.add_controller(swipe);
-    }
-
     fn turn(&self, forward: bool) {
         let turned = if forward {
             self.view.forward()
@@ -380,10 +349,6 @@ impl Window {
         });
         self.window.add_controller(keys);
     }
-}
-
-fn is_swipe(x: f64, y: f64) -> bool {
-    x.abs() > SWIPE && x.abs() > 2.0 * y.abs()
 }
 
 fn song_button(tooltip: &str) -> gtk::Button {

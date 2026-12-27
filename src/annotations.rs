@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
+use std::ops::Range;
 
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 
@@ -163,6 +164,17 @@ pub struct Sheet {
     stroke: Option<Stroke>,
     /// Die letzten Schritte: veränderte Kacheln im Zustand davor.
     undo: VecDeque<Vec<Change>>,
+}
+
+/// Gerenderte Seite oder ein Ausschnitt davon, auf den Anmerkungen kommen.
+pub struct Pixels<'a> {
+    /// Im Format BGRA.
+    pub data: &'a [u8],
+    pub stride: usize,
+    /// Linke obere Ecke auf der ganzen Seite, in denselben Pixeln.
+    pub origin: (usize, usize),
+    /// Maskenpixel je Pixel.
+    pub step: f64,
 }
 
 /// Maskenpixel je Punkt für eine Seite dieser Größe.
@@ -365,11 +377,11 @@ impl Sheet {
 
     /// Legt die Anmerkungen über einen Ausschnitt der gerenderten Seite.
     ///
-    /// `page` sind ihre Pixel im Format BGRA, `cut` der Ausschnitt darin und
-    /// `step` die Maskenpixel je Seitenpixel. `None`, wenn dort nichts steht.
-    pub fn compose(&self, page: &[u8], stride: usize, cut: Area, step: f64) -> Option<Vec<u8>> {
-        let columns = Samples::new(cut.left, cut.right, step, self.area.right);
-        let rows = Samples::new(cut.top, cut.bottom, step, self.area.bottom);
+    /// `None`, wenn dort nichts steht.
+    pub fn compose(&self, page: &Pixels, cut: Area) -> Option<Vec<u8>> {
+        let (x, y) = page.origin;
+        let columns = Samples::new(x + cut.left..x + cut.right, page.step, self.area.right);
+        let rows = Samples::new(y + cut.top..y + cut.bottom, page.step, self.area.bottom);
         let source = Area {
             left: columns.start,
             top: rows.start,
@@ -395,8 +407,8 @@ impl Sheet {
                 let pixels = result.get_or_insert_with(|| {
                     let mut pixels = Vec::with_capacity(row_length * rows.at.len());
                     for y in cut.top..cut.bottom {
-                        let start = y * stride + cut.left * 4;
-                        pixels.extend_from_slice(&page[start..start + row_length]);
+                        let start = y * page.stride + cut.left * 4;
+                        pixels.extend_from_slice(&page.data[start..start + row_length]);
                     }
                     pixels
                 });
@@ -457,18 +469,18 @@ struct Samples {
 }
 
 impl Samples {
-    fn new(first: usize, last: usize, step: f64, size: usize) -> Self {
+    fn new(pixels: Range<usize>, step: f64, size: usize) -> Self {
         let at = |pixel: usize| {
             let position = ((pixel as f64 + 0.5) * step - 0.5).clamp(0.0, (size - 1) as f64);
             let low = position as usize;
             let weight = ((position - low as f64) * 256.0) as u32;
             (low, (low + 1).min(size - 1), weight)
         };
-        let start = at(first).0;
+        let start = at(pixels.start).0;
         Self {
             start,
-            end: at(last - 1).1 + 1,
-            at: (first..last)
+            end: at(pixels.end - 1).1 + 1,
+            at: pixels
                 .map(at)
                 .map(|(low, high, weight)| (low - start, high - start, weight))
                 .collect(),
@@ -685,6 +697,16 @@ mod tests {
         }
     }
 
+    /// Ganze quadratische Seite in dieser Breite.
+    fn pixels(data: &[u8], width: usize) -> Pixels<'_> {
+        Pixels {
+            data,
+            stride: width * 4,
+            origin: (0, 0),
+            step: 1600.0 / width as f64,
+        }
+    }
+
     /// Weiße Seite in dieser Breite mit allen Anmerkungen, je Pixel BGRA.
     fn composed(sheet: &Sheet, width: usize) -> Vec<u8> {
         let page = vec![255; width * width * 4];
@@ -694,8 +716,7 @@ mod tests {
             right: width,
             bottom: width,
         };
-        let step = 1600.0 / width as f64;
-        sheet.compose(&page, width * 4, all, step).unwrap()
+        sheet.compose(&pixels(&page, width), all).unwrap()
     }
 
     #[test]
@@ -730,10 +751,24 @@ mod tests {
                 right: left + 256,
                 bottom: top + 256,
             };
-            let part = sheet.compose(&page, width * 4, cut, 1.25).unwrap();
+            let part = sheet.compose(&pixels(&page, width), cut).unwrap();
             for (y, row) in part.as_chunks::<{ 256 * 4 }>().0.iter().enumerate() {
                 assert_eq!(row, &whole[((top + y) * width + left) * 4..][..256 * 4]);
             }
+
+            // Genauso, wenn nur dieser Teil der Seite gerendert ist.
+            let piece = Pixels {
+                origin: (left, top),
+                step: 1.25,
+                ..pixels(&page, 256)
+            };
+            let start = Area {
+                left: 0,
+                top: 0,
+                right: 256,
+                bottom: 256,
+            };
+            assert_eq!(sheet.compose(&piece, start).unwrap(), part);
         }
         let empty = Area {
             left: 1024,
@@ -741,7 +776,7 @@ mod tests {
             right: 1280,
             bottom: 256,
         };
-        assert_eq!(sheet.compose(&page, width * 4, empty, 1.25), None);
+        assert_eq!(sheet.compose(&pixels(&page, width), empty), None);
     }
 
     #[test]
@@ -754,7 +789,7 @@ mod tests {
             right: 8,
             bottom: 8,
         };
-        let on = |gray: u8| sheet.compose(&[gray; 1600 * 4 * 8], 1600 * 4, cut, 1.0);
+        let on = |gray: u8| sheet.compose(&pixels(&[gray; 1600 * 4 * 8], 1600), cut);
         assert_eq!(on(0).unwrap()[..3], [0, 0, 0]);
         assert_eq!(on(255).unwrap()[..3], [40, 225, 255]);
     }

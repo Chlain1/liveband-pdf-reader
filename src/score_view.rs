@@ -1,21 +1,22 @@
 //! Widget, das eine Notenseite so groß wie möglich zeigt und beschreiben lässt.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
 use gtk::{gdk, glib, glib::translate::IntoGlib, graphene, prelude::*, subclass::prelude::*};
 
-use crate::annotations::{Area, Change, Sheet, Tool, resolution};
+use crate::annotations::{Area, Change, Pixels, Sheet, Tool, resolution};
 use crate::library::Library;
 use crate::navigation::{Navigation, Position};
 use crate::page_cache::PageCache;
 use crate::renderer::{Event, PageImage, PageKey, Renderer, Viewport};
+use crate::zoom::{Placement, Zoom};
 
-/// Kantenlänge der Ausschnitte, in denen die Seite angezeigt wird. Beim
-/// Schreiben ändern sich nur wenige davon.
+/// Kantenlänge der Stücke, in denen die Seite angezeigt wird. Beim Schreiben
+/// ändern sich nur wenige davon.
 const CUT: usize = 256;
 
 /// Meldungen an das Fenster.
@@ -39,78 +40,202 @@ struct Ink {
     sheet: Sheet,
 }
 
-/// Was gerade zu sehen ist.
-struct Shown {
-    position: Position,
-    page: Rc<PageImage>,
-    ink: Option<Ink>,
-    /// Die Seite samt Anmerkungen. Wo keine stehen, teilt sich der Ausschnitt
-    /// die Pixel mit `page`.
+/// Gerenderte Seite oder ein Ausschnitt davon, zerlegt in Stücke.
+struct Picture {
+    image: Rc<PageImage>,
+    /// Stücke samt Anmerkungen. Was fehlt, entsteht beim Anzeigen. Wo nichts
+    /// steht, teilt sich ein Stück die Pixel mit `image`.
     cuts: BTreeMap<(usize, usize), gdk::Texture>,
-    /// Ausschnitte, die neu zusammenzusetzen sind.
-    outdated: BTreeSet<(usize, usize)>,
 }
 
-impl Shown {
-    /// Maskenpixel je Seitenpixel.
-    fn step(&self) -> f64 {
-        resolution(self.page.size) / self.page.scale
+impl Picture {
+    fn new(image: Rc<PageImage>) -> Self {
+        Self {
+            image,
+            cuts: BTreeMap::new(),
+        }
     }
 
     /// Größe in Pixeln.
     fn size(&self) -> (usize, usize) {
-        (self.page.width as usize, self.page.height as usize)
+        (self.image.width as usize, self.image.height as usize)
     }
 
-    /// Merkt vor, was sich in den Masken geändert hat.
-    fn mark(&mut self, area: Area) {
-        let (width, height) = self.size();
-        let step = self.step();
-        // Ein Pixel Rand, weil benachbarte Maskenpixel gemischt werden.
-        let cuts = |from: usize, to: usize, size: usize| {
-            let first = (from as f64 / step - 1.0).max(0.0) as usize;
-            let last = ((to as f64 / step + 1.0) as usize).min(size - 1);
-            first / CUT..=last / CUT
-        };
-        for y in cuts(area.top, area.bottom, height) {
-            for x in cuts(area.left, area.right, width) {
-                self.outdated.insert((x, y));
-            }
+    fn whole(&self) -> Area {
+        let (right, bottom) = self.size();
+        Area {
+            left: 0,
+            top: 0,
+            right,
+            bottom,
         }
     }
 
-    fn mark_all(&mut self) {
-        let (width, height) = self.size();
-        self.outdated = (0..height.div_ceil(CUT))
-            .flat_map(|y| (0..width.div_ceil(CUT)).map(move |x| (x, y)))
-            .collect();
+    /// Maskenpixel je Pixel.
+    fn step(&self) -> f64 {
+        resolution(self.image.size) / self.image.scale
     }
 
-    fn compose(&mut self) {
-        let ((width, height), step) = (self.size(), self.step());
-        let page = &self.page;
-        for (x, y) in std::mem::take(&mut self.outdated) {
-            let cut = Area {
-                left: x * CUT,
-                top: y * CUT,
-                right: ((x + 1) * CUT).min(width),
-                bottom: ((y + 1) * CUT).min(height),
+    /// Verwirft die Stücke, in denen sich die Masken geändert haben.
+    fn forget(&mut self, area: Area) {
+        let step = self.step();
+        let origin = self.image.origin;
+        // Ein Pixel Rand, weil benachbarte Maskenpixel gemischt werden.
+        let changed = |from: usize, to: usize, origin: usize| {
+            let first = (from as f64 / step - 1.0).max(0.0) as usize;
+            let end = (to as f64 / step + 2.0) as usize;
+            first.saturating_sub(origin) / CUT..end.saturating_sub(origin).div_ceil(CUT)
+        };
+        let columns = changed(area.left, area.right, origin.0);
+        let rows = changed(area.top, area.bottom, origin.1);
+        self.cuts
+            .retain(|(x, y), _| !(columns.contains(x) && rows.contains(y)));
+    }
+
+    fn texture(&mut self, x: usize, y: usize, area: Area, ink: Option<&Ink>) -> &gdk::Texture {
+        let step = self.step();
+        self.cuts.entry((x, y)).or_insert_with(|| {
+            let image = &self.image;
+            let (width, height) = (area.right - area.left, area.bottom - area.top);
+            let pixels = Pixels {
+                data: &image.data,
+                stride: image.stride,
+                origin: image.origin,
+                step,
             };
-            let (width, height) = (cut.right - cut.left, cut.bottom - cut.top);
-            let written = self
-                .ink
-                .as_ref()
-                .and_then(|ink| ink.sheet.compose(&page.data, page.stride, cut, step));
-            let texture = match written {
+            match ink.and_then(|ink| ink.sheet.compose(&pixels, area)) {
                 Some(pixels) => texture(&glib::Bytes::from_owned(pixels), width, height, width * 4),
                 None => {
-                    let start = cut.top * page.stride + cut.left * 4;
-                    let end = start + (height - 1) * page.stride + width * 4;
-                    let pixels = glib::Bytes::from_bytes(&page.data, start..end);
-                    texture(&pixels, width, height, page.stride)
+                    let start = area.top * image.stride + area.left * 4;
+                    let end = start + (height - 1) * image.stride + width * 4;
+                    let pixels = glib::Bytes::from_bytes(&image.data, start..end);
+                    texture(&pixels, width, height, image.stride)
                 }
-            };
-            self.cuts.insert((x, y), texture);
+            }
+        })
+    }
+
+    /// Lage eines Teils auf der Anzeigefläche. `scale` sind Gerätepixel je Punkt.
+    fn spot(&self, area: Area, place: Placement, scale: f64) -> Spot {
+        let ratio = scale / self.image.scale;
+        // Ganze Pixel, sonst blieben beim Zoomen Nähte zwischen den Stücken.
+        let edge = |start: f64, pixel: usize| (start + pixel as f64 * ratio).round();
+        let (x, y) = self.image.origin;
+        Spot {
+            left: edge(place.left, x + area.left),
+            top: edge(place.top, y + area.top),
+            right: edge(place.left, x + area.right),
+            bottom: edge(place.top, y + area.bottom),
+        }
+    }
+}
+
+/// Rechteck auf der Anzeigefläche in Gerätepixeln.
+#[derive(Clone, Copy)]
+struct Spot {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl Spot {
+    fn contains(self, other: Self) -> bool {
+        self.left <= other.left
+            && self.top <= other.top
+            && self.right >= other.right
+            && self.bottom >= other.bottom
+    }
+
+    fn is_visible(self, viewport: Viewport) -> bool {
+        self.right > 0.0
+            && self.bottom > 0.0
+            && self.left < f64::from(viewport.width)
+            && self.top < f64::from(viewport.height)
+    }
+}
+
+/// Was gerade zu sehen ist.
+struct Shown {
+    position: Position,
+    /// Die ganze Seite. Vergrößert ist sie unscharf.
+    page: Picture,
+    /// Der vergrößerte Ausschnitt in voller Schärfe.
+    detail: Option<(PageKey, Picture)>,
+    zoom: Zoom,
+    /// Lage beim Anfassen, solange Finger die Seite bewegen.
+    grabbed: Option<Placement>,
+    ink: Option<Ink>,
+}
+
+impl Shown {
+    fn placement(&self, viewport: Viewport) -> Placement {
+        let image = &self.page.image;
+        let (width, height) = (f64::from(image.width), f64::from(image.height));
+        let (max_width, max_height) = (f64::from(viewport.width), f64::from(viewport.height));
+        // Nur Seiten in alter Größe werden bis zum Neurendern skaliert.
+        let exact = width == max_width || height == max_height;
+        let fit = (max_width / width).min(max_height / height);
+        let fit = if exact && fit >= 1.0 { 1.0 } else { fit };
+        let scale = image.scale * fit;
+        let place = self
+            .zoom
+            .placement((image.size.0 * scale, image.size.1 * scale), viewport);
+        Placement {
+            fit: place.fit * fit,
+            ..place
+        }
+    }
+
+    /// Bestellung für den scharfen Ausschnitt, wenn einer nötig ist.
+    fn wanted_detail(&self, viewport: Viewport) -> Option<PageKey> {
+        if self.grabbed.is_some() {
+            return None;
+        }
+        let image = &self.page.image;
+        let size = (image.size.0 * image.scale, image.size.1 * image.scale);
+        Some(PageKey {
+            position: self.position,
+            viewport,
+            crop: Some(self.zoom.crop(size, viewport)?),
+        })
+    }
+
+    fn forget(&mut self, area: Area) {
+        self.page.forget(area);
+        if let Some((_, detail)) = &mut self.detail {
+            detail.forget(area);
+        }
+    }
+
+    /// Ruft `draw` für jedes sichtbare Stück auf, von unten nach oben.
+    fn draw(&mut self, viewport: Viewport, mut draw: impl FnMut(&gdk::Texture, Spot)) {
+        let place = self.placement(viewport);
+        let scale = self.page.image.scale * place.fit;
+        let covered = self
+            .detail
+            .as_ref()
+            .map(|(_, detail)| detail.spot(detail.whole(), place, scale));
+        let detail = self.detail.as_mut().map(|(_, detail)| (detail, None));
+        for (picture, covered) in [Some((&mut self.page, covered)), detail]
+            .into_iter()
+            .flatten()
+        {
+            let (width, height) = picture.size();
+            for y in 0..height.div_ceil(CUT) {
+                for x in 0..width.div_ceil(CUT) {
+                    let area = Area {
+                        left: x * CUT,
+                        top: y * CUT,
+                        right: ((x + 1) * CUT).min(width),
+                        bottom: ((y + 1) * CUT).min(height),
+                    };
+                    let spot = picture.spot(area, place, scale);
+                    if spot.is_visible(viewport) && !covered.is_some_and(|c| c.contains(spot)) {
+                        draw(picture.texture(x, y, area, self.ink.as_ref()), spot);
+                    }
+                }
+            }
         }
     }
 }
@@ -169,38 +294,23 @@ impl WidgetImpl for Inner {
         let Some(shown) = shown.as_mut() else {
             return;
         };
-        shown.compose();
         // In Gerätepixeln rechnen, damit die Seite 1:1 und scharf erscheint.
         let device_scale = self.obj().device_scale();
-        let (left, top, fit) = placement(&shown.page, self.viewport.get());
+        let logical = |value: f64| (value / device_scale) as f32;
         // Nicht `append_scaled_texture`: Das rechnet bei 125 % und 150 % erst auf
         // logische Pixel herunter, und Notenlinien werden ungleichmäßig.
-        let logical = |value: f64| (value / device_scale) as f32;
-        for ((x, y), texture) in &shown.cuts {
+        shown.draw(self.viewport.get(), |texture, spot| {
             snapshot.append_texture(
                 texture,
                 &graphene::Rect::new(
-                    logical(left + (x * CUT) as f64 * fit),
-                    logical(top + (y * CUT) as f64 * fit),
-                    logical(f64::from(texture.width()) * fit),
-                    logical(f64::from(texture.height()) * fit),
+                    logical(spot.left),
+                    logical(spot.top),
+                    logical(spot.right - spot.left),
+                    logical(spot.bottom - spot.top),
                 ),
             );
-        }
+        });
     }
-}
-
-/// Linke obere Ecke der Seite in Gerätepixeln und ihre Vergrößerung.
-fn placement(image: &PageImage, viewport: Viewport) -> (f64, f64, f64) {
-    let (width, height) = (f64::from(image.width), f64::from(image.height));
-    let (max_width, max_height) = (f64::from(viewport.width), f64::from(viewport.height));
-    // Nur Seiten in alter Größe werden bis zum Neurendern skaliert.
-    let exact = width == max_width || height == max_height;
-    let fit = (max_width / width).min(max_height / height);
-    let fit = if exact && fit >= 1.0 { 1.0 } else { fit };
-    let left = ((max_width - width * fit) / 2.0).floor();
-    let top = ((max_height - height * fit) / 2.0).floor();
-    (left, top, fit)
 }
 
 glib::wrapper! {
@@ -315,17 +425,75 @@ impl ScoreView {
         let Some(shown) = shown.as_mut() else {
             return;
         };
-        let (left, top, fit) = placement(&shown.page, viewport);
-        let step = shown.step();
+        let place = shown.placement(viewport);
+        let step = shown.page.step() / place.fit;
         let Some(ink) = &mut shown.ink else {
             return;
         };
-        let x = (x * device_scale - left) / fit * step;
-        let y = (y * device_scale - top) / fit * step;
+        let x = (x * device_scale - place.left) * step;
+        let y = (y * device_scale - place.top) * step;
         if let Some(area) = change(&mut ink.sheet, x, y) {
-            shown.mark(area);
+            shown.forget(area);
             self.queue_draw();
         }
+    }
+
+    pub fn is_zoomed(&self) -> bool {
+        let shown = self.imp().shown.borrow();
+        shown.as_ref().is_some_and(|shown| shown.zoom.is_active())
+    }
+
+    /// Finger haben die Seite angefasst.
+    pub fn grab_page(&self) {
+        let viewport = self.imp().viewport.get();
+        if let Some(shown) = self.imp().shown.borrow_mut().as_mut() {
+            shown.grabbed = Some(shown.placement(viewport));
+        }
+    }
+
+    /// Verschiebt eine vergrößerte Seite seit dem Anfassen um so viel.
+    pub fn move_page(&self, x: f64, y: f64) {
+        let scale = self.device_scale();
+        self.adjust_zoom(|zoom, start| {
+            if zoom.is_active() {
+                zoom.moved(start, (x * scale, y * scale))
+            } else {
+                zoom
+            }
+        });
+    }
+
+    /// Vergrößert seit dem Anfassen um `factor`. Was unter `from` lag, liegt
+    /// danach unter `to`.
+    pub fn zoom_page(&self, factor: f64, from: (f64, f64), to: (f64, f64)) {
+        let scale = self.device_scale();
+        let device = |(x, y): (f64, f64)| (x * scale, y * scale);
+        self.adjust_zoom(|_, start| Zoom::pinched(start, factor, device(from), device(to)));
+    }
+
+    fn adjust_zoom(&self, change: impl FnOnce(Zoom, Placement) -> Zoom) {
+        if let Some(shown) = self.imp().shown.borrow_mut().as_mut()
+            && let Some(start) = shown.grabbed
+        {
+            let zoom = change(shown.zoom, start);
+            if zoom != shown.zoom {
+                shown.zoom = zoom;
+                self.queue_draw();
+            }
+        }
+    }
+
+    /// Die Finger sind weg, jetzt lohnt sich ein scharfes Bild.
+    pub fn release_page(&self) {
+        if let Some(shown) = self.imp().shown.borrow_mut().as_mut() {
+            shown.grabbed = None;
+            shown.zoom = shown.zoom.settled();
+            if !shown.zoom.is_active() {
+                shown.detail = None;
+            }
+        }
+        self.queue_draw();
+        self.refresh();
     }
 
     /// Beendet den laufenden Strich und speichert ihn.
@@ -345,7 +513,7 @@ impl ScoreView {
         let result = change(&mut shown.ink.as_mut()?.sheet);
         Some(result.map(|(area, changes)| {
             if let Some(area) = area {
-                shown.mark(area);
+                shown.forget(area);
                 self.queue_draw();
             }
             changes
@@ -486,17 +654,26 @@ impl ScoreView {
                         took.as_secs_f64() * 1000.0
                     );
                 }
-                if self.wanted().contains(&key) {
+                if key.crop.is_some() {
+                    if self.wanted_detail() == Some(key)
+                        && let Some(shown) = imp.shown.borrow_mut().as_mut()
+                    {
+                        shown.detail = Some((key, Picture::new(Rc::new(image))));
+                        self.queue_draw();
+                    }
+                } else if self.wanted().contains(&key) {
                     imp.cache.borrow_mut().insert(key, Rc::new(image));
                     self.show_current();
                 }
             }
             Event::RenderFailed { key, message } => {
                 if Some(key.position) == self.navigation().current() {
-                    // Lieber leer als eine falsche Seite.
-                    self.finish_stroke();
-                    imp.shown.replace(None);
-                    self.queue_draw();
+                    if key.crop.is_none() {
+                        // Lieber leer als eine falsche Seite.
+                        self.finish_stroke();
+                        imp.shown.replace(None);
+                        self.queue_draw();
+                    }
                     self.emit(Notice::Failed(format!(
                         "Seite {} lässt sich nicht anzeigen: {message}",
                         key.position.page + 1
@@ -517,8 +694,20 @@ impl ScoreView {
             .current()
             .into_iter()
             .chain(navigation.upcoming())
-            .map(|position| PageKey { position, viewport })
+            .map(|position| PageKey {
+                position,
+                viewport,
+                crop: None,
+            })
             .collect()
+    }
+
+    fn wanted_detail(&self) -> Option<PageKey> {
+        let shown = self.imp().shown.borrow();
+        shown
+            .as_ref()
+            .filter(|shown| Some(shown.position) == self.navigation().current())?
+            .wanted_detail(self.imp().viewport.get())
     }
 
     /// Gibt Überflüssiges frei, bestellt Fehlendes und zeigt, was da ist.
@@ -528,11 +717,20 @@ impl ScoreView {
         if wanted.is_empty() {
             return;
         }
-        let missing = {
+        let mut missing = {
             let mut cache = imp.cache.borrow_mut();
             cache.retain_pages(&wanted);
             cache.missing(&wanted)
         };
+        let present = {
+            let shown = imp.shown.borrow();
+            let detail = shown.as_ref().and_then(|shown| shown.detail.as_ref());
+            detail.map(|(key, _)| *key)
+        };
+        if let Some(detail) = self.wanted_detail().filter(|key| Some(*key) != present) {
+            // Vor der nächsten Seite, die gerade niemand sieht.
+            missing.insert(0, detail);
+        }
         if let Some(renderer) = imp.renderer.borrow().as_ref() {
             renderer.request(missing);
         }
@@ -548,7 +746,7 @@ impl ScoreView {
             return;
         };
         let same_position = match imp.shown.borrow().as_ref() {
-            Some(shown) if Rc::ptr_eq(&shown.page, &page) => return,
+            Some(shown) if Rc::ptr_eq(&shown.page.image, &page) => return,
             Some(shown) => shown.position == position,
             None => false,
         };
@@ -564,16 +762,15 @@ impl ScoreView {
                 None
             })
         };
-        let mut shown = Shown {
+        // Jede neue Seite ist zuerst ganz zu sehen.
+        imp.shown.replace(Some(Shown {
             position,
-            page,
+            page: Picture::new(page),
+            detail: None,
+            zoom: Zoom::default(),
+            grabbed: None,
             ink,
-            cuts: BTreeMap::new(),
-            outdated: BTreeSet::new(),
-        };
-        shown.mark_all();
-        shown.compose();
-        imp.shown.replace(Some(shown));
+        }));
         self.emit(Notice::UndoChanged);
         self.queue_draw();
         if let Some(turned_at) = imp.turned_at.take()
@@ -600,6 +797,11 @@ impl ScoreView {
             height: pixels(self.height()),
         };
         if self.imp().viewport.replace(viewport) != viewport {
+            // Gedreht passt der alte Ausschnitt nicht mehr.
+            if let Some(shown) = self.imp().shown.borrow_mut().as_mut() {
+                shown.zoom = Zoom::default();
+                shown.detail = None;
+            }
             self.refresh();
         }
     }
