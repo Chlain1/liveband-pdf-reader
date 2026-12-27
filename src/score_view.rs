@@ -1,19 +1,118 @@
-//! Widget, das eine Notenseite so groß wie möglich zeigt.
+//! Widget, das eine Notenseite so groß wie möglich zeigt und beschreiben lässt.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Instant;
 
-use gtk::{gdk, glib, graphene, prelude::*, subclass::prelude::*};
+use gtk::{gdk, glib, glib::translate::IntoGlib, graphene, prelude::*, subclass::prelude::*};
 
+use crate::annotations::{Area, Change, Sheet, Tool, resolution};
+use crate::library::Library;
 use crate::navigation::{Navigation, Position};
 use crate::page_cache::PageCache;
 use crate::renderer::{Event, PageImage, PageKey, Renderer, Viewport};
 
+/// Kantenlänge der Ausschnitte, in denen die Seite angezeigt wird. Beim
+/// Schreiben ändern sich nur wenige davon.
+const CUT: usize = 256;
+
 /// Meldungen an das Fenster.
 pub enum Notice {
     PageChanged,
-    RenderFailed(String),
+    /// Es gibt mehr oder weniger rückgängig zu machen.
+    UndoChanged,
+    Failed(String),
+}
+
+/// Ein Song zum Anzeigen.
+pub struct Source {
+    pub path: PathBuf,
+    /// Kennung in der Bibliothek. Nur dort lassen sich Anmerkungen speichern.
+    pub id: Option<i64>,
+}
+
+/// Anmerkungen der sichtbaren Seite.
+struct Ink {
+    song: i64,
+    sheet: Sheet,
+}
+
+/// Was gerade zu sehen ist.
+struct Shown {
+    position: Position,
+    page: Rc<PageImage>,
+    ink: Option<Ink>,
+    /// Die Seite samt Anmerkungen. Wo keine stehen, teilt sich der Ausschnitt
+    /// die Pixel mit `page`.
+    cuts: BTreeMap<(usize, usize), gdk::Texture>,
+    /// Ausschnitte, die neu zusammenzusetzen sind.
+    outdated: BTreeSet<(usize, usize)>,
+}
+
+impl Shown {
+    /// Maskenpixel je Seitenpixel.
+    fn step(&self) -> f64 {
+        resolution(self.page.size) / self.page.scale
+    }
+
+    /// Größe in Pixeln.
+    fn size(&self) -> (usize, usize) {
+        (self.page.width as usize, self.page.height as usize)
+    }
+
+    /// Merkt vor, was sich in den Masken geändert hat.
+    fn mark(&mut self, area: Area) {
+        let (width, height) = self.size();
+        let step = self.step();
+        // Ein Pixel Rand, weil benachbarte Maskenpixel gemischt werden.
+        let cuts = |from: usize, to: usize, size: usize| {
+            let first = (from as f64 / step - 1.0).max(0.0) as usize;
+            let last = ((to as f64 / step + 1.0) as usize).min(size - 1);
+            first / CUT..=last / CUT
+        };
+        for y in cuts(area.top, area.bottom, height) {
+            for x in cuts(area.left, area.right, width) {
+                self.outdated.insert((x, y));
+            }
+        }
+    }
+
+    fn mark_all(&mut self) {
+        let (width, height) = self.size();
+        self.outdated = (0..height.div_ceil(CUT))
+            .flat_map(|y| (0..width.div_ceil(CUT)).map(move |x| (x, y)))
+            .collect();
+    }
+
+    fn compose(&mut self) {
+        let ((width, height), step) = (self.size(), self.step());
+        let page = &self.page;
+        for (x, y) in std::mem::take(&mut self.outdated) {
+            let cut = Area {
+                left: x * CUT,
+                top: y * CUT,
+                right: ((x + 1) * CUT).min(width),
+                bottom: ((y + 1) * CUT).min(height),
+            };
+            let (width, height) = (cut.right - cut.left, cut.bottom - cut.top);
+            let written = self
+                .ink
+                .as_ref()
+                .and_then(|ink| ink.sheet.compose(&page.data, page.stride, cut, step));
+            let texture = match written {
+                Some(pixels) => texture(&glib::Bytes::from_owned(pixels), width, height, width * 4),
+                None => {
+                    let start = cut.top * page.stride + cut.left * 4;
+                    let end = start + (height - 1) * page.stride + width * 4;
+                    let pixels = glib::Bytes::from_bytes(&page.data, start..end);
+                    texture(&pixels, width, height, page.stride)
+                }
+            };
+            self.cuts.insert((x, y), texture);
+        }
+    }
 }
 
 type Listener = Box<dyn Fn(Notice)>;
@@ -24,9 +123,14 @@ pub struct Inner {
     /// Zählt Öffnungen, damit späte Meldungen der vorigen nicht stören.
     generation: Cell<u64>,
     navigation: RefCell<Navigation>,
-    cache: RefCell<PageCache<gdk::Texture>>,
-    /// Was gerade zu sehen ist. Bleibt stehen, bis die neue Seite fertig ist.
-    shown: RefCell<Option<gdk::Texture>>,
+    cache: RefCell<PageCache<Rc<PageImage>>>,
+    /// Bleibt stehen, bis die neue Seite fertig ist.
+    shown: RefCell<Option<Shown>>,
+    library: RefCell<Option<Rc<RefCell<Library>>>>,
+    /// Kennungen der Songs in der Bibliothek.
+    ids: RefCell<Vec<Option<i64>>>,
+    /// Setzt die Werkzeugleiste.
+    tool: Cell<Option<Tool>>,
     viewport: Cell<Viewport>,
     listener: RefCell<Option<Listener>>,
     log: Cell<bool>,
@@ -61,30 +165,42 @@ impl WidgetImpl for Inner {
     }
 
     fn snapshot(&self, snapshot: &gtk::Snapshot) {
-        let shown = self.shown.borrow();
-        let Some(texture) = shown.as_ref() else {
+        let mut shown = self.shown.borrow_mut();
+        let Some(shown) = shown.as_mut() else {
             return;
         };
+        shown.compose();
         // In Gerätepixeln rechnen, damit die Seite 1:1 und scharf erscheint.
         let device_scale = self.obj().device_scale();
-        let viewport = self.viewport.get();
-        let (width, height) = (f64::from(texture.width()), f64::from(texture.height()));
-        let (max_width, max_height) = (f64::from(viewport.width), f64::from(viewport.height));
-        // Nur Seiten in alter Größe werden bis zum Neurendern skaliert.
-        let exact = width == max_width || height == max_height;
-        let fit = (max_width / width).min(max_height / height);
-        let fit = if exact && fit >= 1.0 { 1.0 } else { fit };
-        let (width, height) = (width * fit, height * fit);
-        let x = ((max_width - width) / 2.0).floor();
-        let y = ((max_height - height) / 2.0).floor();
-        let logical = |value: f64| (value / device_scale) as f32;
+        let (left, top, fit) = placement(&shown.page, self.viewport.get());
         // Nicht `append_scaled_texture`: Das rechnet bei 125 % und 150 % erst auf
         // logische Pixel herunter, und Notenlinien werden ungleichmäßig.
-        snapshot.append_texture(
-            texture,
-            &graphene::Rect::new(logical(x), logical(y), logical(width), logical(height)),
-        );
+        let logical = |value: f64| (value / device_scale) as f32;
+        for ((x, y), texture) in &shown.cuts {
+            snapshot.append_texture(
+                texture,
+                &graphene::Rect::new(
+                    logical(left + (x * CUT) as f64 * fit),
+                    logical(top + (y * CUT) as f64 * fit),
+                    logical(f64::from(texture.width()) * fit),
+                    logical(f64::from(texture.height()) * fit),
+                ),
+            );
+        }
     }
+}
+
+/// Linke obere Ecke der Seite in Gerätepixeln und ihre Vergrößerung.
+fn placement(image: &PageImage, viewport: Viewport) -> (f64, f64, f64) {
+    let (width, height) = (f64::from(image.width), f64::from(image.height));
+    let (max_width, max_height) = (f64::from(viewport.width), f64::from(viewport.height));
+    // Nur Seiten in alter Größe werden bis zum Neurendern skaliert.
+    let exact = width == max_width || height == max_height;
+    let fit = (max_width / width).min(max_height / height);
+    let fit = if exact && fit >= 1.0 { 1.0 } else { fit };
+    let left = ((max_width - width * fit) / 2.0).floor();
+    let top = ((max_height - height * fit) / 2.0).floor();
+    (left, top, fit)
 }
 
 glib::wrapper! {
@@ -94,14 +210,192 @@ glib::wrapper! {
 }
 
 impl ScoreView {
-    /// Mit `log` gibt die Ansicht Renderzeiten auf der Konsole aus.
-    pub fn new(log: bool) -> Self {
+    /// Im Entwicklungsmodus ersetzt die Maus den Stift, und Renderzeiten stehen
+    /// auf der Konsole.
+    pub fn new(dev: bool) -> Self {
         let view: Self = glib::Object::builder()
             .property("hexpand", true)
             .property("vexpand", true)
             .build();
-        view.imp().log.set(log);
+        view.imp().log.set(dev);
+        view.add_pen(dev);
         view
+    }
+
+    fn add_pen(&self, mouse: bool) {
+        let pen = gtk::GestureStylus::new();
+        // Ohne diese Einschränkung meldet die Geste auch die Maus.
+        pen.set_stylus_only(!mouse);
+        pen.connect_down(glib::clone!(
+            #[weak(rename_to = view)]
+            self,
+            move |pen, x, y| {
+                if !is_tip(pen) {
+                    return;
+                }
+                view.finish_stroke();
+                let turned_over = pen
+                    .device_tool()
+                    .is_some_and(|tool| tool.tool_type() == gdk::DeviceToolType::Eraser);
+                let tool = if turned_over {
+                    Some(Tool::Eraser)
+                } else {
+                    view.imp().tool.get()
+                };
+                let pressure = pressure(pen.axis(gdk::AxisUse::Pressure));
+                if let Some(tool) = tool {
+                    view.on_sheet(x, y, |sheet, x, y| sheet.pen_down(tool, x, y, pressure));
+                }
+            }
+        ));
+        pen.connect_motion(glib::clone!(
+            #[weak(rename_to = view)]
+            self,
+            move |pen, x, y| {
+                // GTK meldet je Bild nur eine Bewegung, der Rest steht im Rückblick.
+                for point in pen.backlog().unwrap_or_default() {
+                    let axis = |axis: gdk::AxisUse| point.axes()[axis.into_glib() as usize];
+                    let pressure = pressure(
+                        point
+                            .flags()
+                            .contains(gdk::AxisFlags::PRESSURE)
+                            .then(|| axis(gdk::AxisUse::Pressure)),
+                    );
+                    view.on_sheet(
+                        axis(gdk::AxisUse::X),
+                        axis(gdk::AxisUse::Y),
+                        |sheet, x, y| sheet.pen_move(x, y, pressure),
+                    );
+                }
+                let pressure = pressure(pen.axis(gdk::AxisUse::Pressure));
+                view.on_sheet(x, y, |sheet, x, y| sheet.pen_move(x, y, pressure));
+            }
+        ));
+        // `cancel` zählt nicht: Das kommt auch, wenn beim Schreiben die Seitentaste
+        // gedrückt wird, und dann geht der Strich weiter.
+        pen.connect_up(glib::clone!(
+            #[weak(rename_to = view)]
+            self,
+            move |pen, _, _| if is_tip(pen) {
+                view.finish_stroke();
+            }
+        ));
+        self.add_controller(pen);
+    }
+
+    /// Hier werden Anmerkungen gelesen und gespeichert.
+    pub fn set_library(&self, library: Rc<RefCell<Library>>) {
+        self.imp().library.replace(Some(library));
+    }
+
+    pub fn set_tool(&self, tool: Tool) {
+        self.imp().tool.set(Some(tool));
+    }
+
+    pub fn can_undo(&self) -> bool {
+        let shown = self.imp().shown.borrow();
+        let ink = shown.as_ref().and_then(|shown| shown.ink.as_ref());
+        ink.is_some_and(|ink| ink.sheet.can_undo())
+    }
+
+    pub fn undo(&self) {
+        self.finish_stroke();
+        match self.change_sheet(Sheet::undo) {
+            Some(Ok(changes)) => self.save(&changes),
+            Some(Err(message)) => self.emit(Notice::Failed(message)),
+            None => {}
+        }
+    }
+
+    /// Ruft `change` mit der Position in Maskenpixeln auf.
+    fn on_sheet(&self, x: f64, y: f64, change: impl FnOnce(&mut Sheet, f64, f64) -> Option<Area>) {
+        let device_scale = self.device_scale();
+        let viewport = self.imp().viewport.get();
+        let mut shown = self.imp().shown.borrow_mut();
+        let Some(shown) = shown.as_mut() else {
+            return;
+        };
+        let (left, top, fit) = placement(&shown.page, viewport);
+        let step = shown.step();
+        let Some(ink) = &mut shown.ink else {
+            return;
+        };
+        let x = (x * device_scale - left) / fit * step;
+        let y = (y * device_scale - top) / fit * step;
+        if let Some(area) = change(&mut ink.sheet, x, y) {
+            shown.mark(area);
+            self.queue_draw();
+        }
+    }
+
+    /// Beendet den laufenden Strich und speichert ihn.
+    fn finish_stroke(&self) {
+        if let Some(Ok(changes)) = self.change_sheet(|sheet| Ok(sheet.pen_up())) {
+            self.save(&changes);
+        }
+    }
+
+    /// Ändert die sichtbaren Anmerkungen und liefert, was zu speichern ist.
+    fn change_sheet(
+        &self,
+        change: impl FnOnce(&mut Sheet) -> Result<(Option<Area>, Vec<Change>), String>,
+    ) -> Option<Result<Vec<Change>, String>> {
+        let mut shown = self.imp().shown.borrow_mut();
+        let shown = shown.as_mut()?;
+        let result = change(&mut shown.ink.as_mut()?.sheet);
+        Some(result.map(|(area, changes)| {
+            if let Some(area) = area {
+                shown.mark(area);
+                self.queue_draw();
+            }
+            changes
+        }))
+    }
+
+    fn save(&self, changes: &[Change]) {
+        if changes.is_empty() {
+            return;
+        }
+        let imp = self.imp();
+        let start = Instant::now();
+        let result = {
+            let (shown, library) = (imp.shown.borrow(), imp.library.borrow());
+            let (Some(shown), Some(library)) = (shown.as_ref(), library.as_ref()) else {
+                return;
+            };
+            let Some(ink) = &shown.ink else {
+                return;
+            };
+            library
+                .borrow_mut()
+                .save_annotations(ink.song, shown.position.page, changes)
+        };
+        if imp.log.get() {
+            eprintln!(
+                "{} Kacheln in {:.1} ms gespeichert",
+                changes.len(),
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        if let Err(message) = result {
+            self.emit(Notice::Failed(format!(
+                "Anmerkung nicht gespeichert: {message}"
+            )));
+        }
+        self.emit(Notice::UndoChanged);
+    }
+
+    /// Anmerkungen einer Seite. `None`, wenn der Song nicht in der Bibliothek ist.
+    fn load_ink(&self, position: Position, page: &PageImage) -> Result<Option<Ink>, String> {
+        let imp = self.imp();
+        let song = imp.ids.borrow().get(position.song).copied().flatten();
+        let library = imp.library.borrow();
+        let (Some(song), Some(library)) = (song, library.as_ref()) else {
+            return Ok(None);
+        };
+        let stored = library.borrow().annotations(song, position.page)?;
+        let sheet = Sheet::new(page.size, stored)?;
+        Ok(Some(Ink { song, sheet }))
     }
 
     pub fn set_listener(&self, listener: impl Fn(Notice) + 'static) {
@@ -113,8 +407,10 @@ impl ScoreView {
     }
 
     /// Zeigt die Songs ab der Position in `navigation`.
-    pub fn open(&self, songs: Vec<PathBuf>, navigation: Navigation) {
+    pub fn open(&self, songs: Vec<Source>, navigation: Navigation) {
         self.close();
+        let (songs, ids) = songs.into_iter().map(|song| (song.path, song.id)).unzip();
+        self.imp().ids.replace(ids);
         let generation = self.imp().generation.get();
         let view = glib::SendWeakRef::from(self.downgrade());
         let renderer = Renderer::new(songs, move |event| {
@@ -135,6 +431,7 @@ impl ScoreView {
 
     /// Schließt alles und gibt die Seiten frei.
     pub fn close(&self) {
+        self.finish_stroke();
         let imp = self.imp();
         imp.generation.set(imp.generation.get() + 1);
         imp.renderer.replace(None);
@@ -190,16 +487,17 @@ impl ScoreView {
                     );
                 }
                 if self.wanted().contains(&key) {
-                    imp.cache.borrow_mut().insert(key, texture(image));
+                    imp.cache.borrow_mut().insert(key, Rc::new(image));
                     self.show_current();
                 }
             }
             Event::RenderFailed { key, message } => {
                 if Some(key.position) == self.navigation().current() {
                     // Lieber leer als eine falsche Seite.
+                    self.finish_stroke();
                     imp.shown.replace(None);
                     self.queue_draw();
-                    self.emit(Notice::RenderFailed(format!(
+                    self.emit(Notice::Failed(format!(
                         "Seite {} lässt sich nicht anzeigen: {message}",
                         key.position.page + 1
                     )));
@@ -243,17 +541,40 @@ impl ScoreView {
 
     fn show_current(&self) {
         let imp = self.imp();
-        let current = self
-            .navigation()
-            .current()
-            .and_then(|position| imp.cache.borrow().get(position).cloned());
-        let Some(current) = current else {
+        let Some(position) = self.navigation().current() else {
             return;
         };
-        if imp.shown.borrow().as_ref() == Some(&current) {
+        let Some(page) = imp.cache.borrow().get(position).cloned() else {
             return;
-        }
-        imp.shown.replace(Some(current));
+        };
+        let same_position = match imp.shown.borrow().as_ref() {
+            Some(shown) if Rc::ptr_eq(&shown.page, &page) => return,
+            Some(shown) => shown.position == position,
+            None => false,
+        };
+        // Dieselbe Seite in neuer Größe behält ihre Anmerkungen.
+        let ink = if same_position {
+            imp.shown.take().and_then(|shown| shown.ink)
+        } else {
+            self.finish_stroke();
+            self.load_ink(position, &page).unwrap_or_else(|message| {
+                self.emit(Notice::Failed(format!(
+                    "Anmerkungen lassen sich nicht laden: {message}"
+                )));
+                None
+            })
+        };
+        let mut shown = Shown {
+            position,
+            page,
+            ink,
+            cuts: BTreeMap::new(),
+            outdated: BTreeSet::new(),
+        };
+        shown.mark_all();
+        shown.compose();
+        imp.shown.replace(Some(shown));
+        self.emit(Notice::UndoChanged);
         self.queue_draw();
         if let Some(turned_at) = imp.turned_at.take()
             && imp.log.get()
@@ -290,13 +611,31 @@ impl ScoreView {
     }
 }
 
-fn texture(image: PageImage) -> gdk::Texture {
+fn texture(pixels: &glib::Bytes, width: usize, height: usize, stride: usize) -> gdk::Texture {
     gdk::MemoryTexture::new(
-        image.width,
-        image.height,
-        gdk::MemoryFormat::B8g8r8x8,
-        &image.data,
-        image.stride,
+        width as i32,
+        height as i32,
+        gdk::MemoryFormat::B8g8r8a8Premultiplied,
+        pixels,
+        stride,
     )
     .upcast()
+}
+
+/// Setzt gerade die Spitze auf oder ab? Es melden sich auch die Knöpfe am Stift
+/// und im Entwicklungsmodus der Finger.
+fn is_tip(pen: &gtk::GestureStylus) -> bool {
+    !pen.current_event().is_some_and(|event| {
+        matches!(
+            event.event_type(),
+            gdk::EventType::TouchBegin | gdk::EventType::TouchEnd
+        ) || event
+            .downcast_ref::<gdk::ButtonEvent>()
+            .is_some_and(|event| event.button() != gdk::BUTTON_PRIMARY)
+    })
+}
+
+/// Die Maus im Entwicklungsmodus hat keinen Druck.
+fn pressure(axis: Option<f64>) -> f64 {
+    axis.unwrap_or(0.5)
 }

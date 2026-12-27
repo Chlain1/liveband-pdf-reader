@@ -1,13 +1,13 @@
 //! Oberfläche der Bibliothek: Songs, Setlists und Inhalt einer Setlist.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
 
 use crate::library::{self, Direction, Library, Song};
+use crate::score_view::Source;
 
 const SONGS: &str = "songs";
 const SETLISTS: &str = "setlists";
@@ -21,14 +21,14 @@ pub const TOUCH: i32 = 44;
 /// Ein Song, wie ihn die Notenansicht braucht.
 pub struct Track {
     pub title: String,
-    pub path: PathBuf,
+    pub source: Source,
     pub pages: usize,
 }
 
 type Play = Box<dyn Fn(Vec<Track>, usize)>;
 
 pub struct LibraryView {
-    library: RefCell<Library>,
+    library: Rc<RefCell<Library>>,
     navigation: adw::NavigationView,
     toasts: adw::ToastOverlay,
     songs: SongList,
@@ -40,7 +40,7 @@ pub struct LibraryView {
 
 impl LibraryView {
     /// `play` öffnet die Songs in der Notenansicht, beginnend beim Index.
-    pub fn new(library: Library, toasts: &adw::ToastOverlay, play: Play) -> Rc<Self> {
+    pub fn new(library: Rc<RefCell<Library>>, toasts: &adw::ToastOverlay, play: Play) -> Rc<Self> {
         let songs = SongList::new();
         let song_stack = with_placeholder(
             &songs.widget,
@@ -96,7 +96,7 @@ impl LibraryView {
         navigation.add(&adw::NavigationPage::new(&start, "Bibliothek"));
 
         let this = Rc::new(Self {
-            library: RefCell::new(library),
+            library,
             navigation,
             toasts: toasts.clone(),
             songs,
@@ -148,7 +148,10 @@ impl LibraryView {
     fn track(&self, song: &Song) -> Track {
         Track {
             title: song.title.clone(),
-            path: self.library.borrow().path(song),
+            source: Source {
+                path: self.library.borrow().path(song),
+                id: Some(song.id),
+            },
             pages: song.pages,
         }
     }
@@ -217,7 +220,7 @@ impl LibraryView {
         let Some(setlists) = self.check(setlists) else {
             return;
         };
-        let copy = "Die Kopie in der App wird gelöscht, dein Original-PDF bleibt.";
+        let copy = "Kopie und Anmerkungen in der App werden gelöscht, dein Original-PDF bleibt.";
         let body = match setlists {
             0 => copy.to_owned(),
             1 => format!("Der Song verschwindet auch aus 1 Setlist. {copy}"),

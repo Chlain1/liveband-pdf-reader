@@ -7,9 +7,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use rusqlite::{Connection, Row, params};
 
+use crate::annotations::{Change, Key, Layer};
 use crate::renderer;
 
-const SCHEMA: &str = "
+/// Schritte von einer Version der Datenbank zur nächsten.
+const VERSIONS: [&str; 2] = [
+    "
     CREATE TABLE songs (
         id     INTEGER PRIMARY KEY AUTOINCREMENT,
         title  TEXT NOT NULL,
@@ -28,7 +31,20 @@ const SCHEMA: &str = "
     );
     CREATE INDEX setlist_order ON setlist_entries(setlist_id, position);
     PRAGMA user_version = 1;
-";
+    ",
+    "
+    CREATE TABLE annotations (
+        song_id INTEGER NOT NULL REFERENCES songs(id),
+        page    INTEGER NOT NULL,
+        layer   INTEGER NOT NULL,
+        x       INTEGER NOT NULL,
+        y       INTEGER NOT NULL,
+        mask    BLOB NOT NULL,
+        PRIMARY KEY (song_id, page, layer, x, y)
+    );
+    PRAGMA user_version = 2;
+    ",
+];
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -99,15 +115,19 @@ impl Library {
         fs::create_dir_all(&folder).map_err(text)?;
         let db = Connection::open(data.join("library.db")).map_err(text)?;
         db.pragma_update(None, "foreign_keys", true).map_err(text)?;
+        // Speichert nach jedem Strich mit einem statt mehreren Zugriffen auf die Platte.
+        db.pragma_update(None, "journal_mode", "wal")
+            .map_err(text)?;
         let version: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(text)?;
-        match version {
-            0 => db
-                .execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))
-                .map_err(text)?,
-            1 => {}
-            _ => return Err("Die Bibliothek stammt von einer neueren Version der App".into()),
+        let missing = usize::try_from(version)
+            .ok()
+            .and_then(|version| VERSIONS.get(version..))
+            .ok_or("Die Bibliothek stammt von einer neueren Version der App")?;
+        for step in missing {
+            db.execute_batch(&format!("BEGIN; {step} COMMIT;"))
+                .map_err(text)?;
         }
         Ok(Self { db, folder })
     }
@@ -166,9 +186,13 @@ impl Library {
         )
     }
 
-    /// Löscht den Song samt PDF-Kopie und nimmt ihn aus allen Setlists.
+    /// Löscht den Song samt PDF-Kopie und Anmerkungen und nimmt ihn aus allen
+    /// Setlists.
     pub fn delete_song(&mut self, id: i64) -> Result<()> {
         let transaction = self.db.transaction().map_err(text)?;
+        transaction
+            .execute("DELETE FROM annotations WHERE song_id = ?1", [id])
+            .map_err(text)?;
         transaction
             .execute("DELETE FROM setlist_entries WHERE song_id = ?1", [id])
             .map_err(text)?;
@@ -279,6 +303,54 @@ impl Library {
                     [*id, position],
                 )
                 .map_err(text)?;
+        }
+        transaction.commit().map_err(text)
+    }
+
+    /// Gespeicherte Kacheln einer Seite, komprimiert.
+    pub fn annotations(&self, song: i64, page: usize) -> Result<Vec<(Key, Vec<u8>)>> {
+        let rows = self.query(
+            "SELECT layer, x, y, mask FROM annotations WHERE song_id = ?1 AND page = ?2",
+            [song, page as i64],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        let key = |layer: i64, x: i64, y: i64| {
+            Some(Key {
+                layer: Layer::from_number(layer)?,
+                x: usize::try_from(x).ok()?,
+                y: usize::try_from(y).ok()?,
+            })
+        };
+        rows.into_iter()
+            .map(|(layer, x, y, mask)| Some((key(layer, x, y)?, mask)))
+            .collect::<Option<_>>()
+            .ok_or_else(|| "Unbekannte Anmerkung".into())
+    }
+
+    /// Schreibt nur die geänderten Kacheln, leere werden gelöscht.
+    pub fn save_annotations(&mut self, song: i64, page: usize, changes: &[Change]) -> Result<()> {
+        let transaction = self.db.transaction().map_err(text)?;
+        for Change { key, mask } in changes {
+            let place = (
+                song,
+                page as i64,
+                key.layer as i64,
+                key.x as i64,
+                key.y as i64,
+            );
+            match mask {
+                Some(mask) => transaction.execute(
+                    "INSERT OR REPLACE INTO annotations (song_id, page, layer, x, y, mask)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![place.0, place.1, place.2, place.3, place.4, mask],
+                ),
+                None => transaction.execute(
+                    "DELETE FROM annotations
+                     WHERE song_id = ?1 AND page = ?2 AND layer = ?3 AND x = ?4 AND y = ?5",
+                    place,
+                ),
+            }
+            .map_err(text)?;
         }
         transaction.commit().map_err(text)
     }
@@ -494,6 +566,93 @@ mod tests {
         fs::remove_file(library.path(b)).unwrap();
         library.delete_song(b.id).unwrap();
         assert!(library.songs().unwrap().is_empty());
+    }
+
+    fn change(layer: Layer, x: usize, mask: Option<&[u8]>) -> Change {
+        Change {
+            key: Key { layer, x, y: 6 },
+            mask: mask.map(<[u8]>::to_vec),
+        }
+    }
+
+    #[test]
+    fn annotations_are_kept_per_page() {
+        let folder = Folder::new("annotations");
+        let data = folder.0.join("data");
+        let id = {
+            let mut library = with_songs(&folder, &["A"]);
+            let id = library.songs().unwrap()[0].id;
+            let first = [
+                change(Layer::Red, 1, Some(b"alt")),
+                change(Layer::Marker, 1, Some(b"gelb")),
+            ];
+            library.save_annotations(id, 0, &first).unwrap();
+            let second = [
+                change(Layer::Red, 1, Some(b"neu")),
+                change(Layer::Marker, 1, None),
+                change(Layer::Green, 9, None),
+            ];
+            library.save_annotations(id, 0, &second).unwrap();
+            library
+                .save_annotations(id, 1, &[change(Layer::Blue, 0, Some(b"blau"))])
+                .unwrap();
+            id
+        };
+        let library = Library::open(&data).unwrap();
+        let key = |layer, x| Key { layer, x, y: 6 };
+        assert_eq!(
+            library.annotations(id, 0).unwrap(),
+            [(key(Layer::Red, 1), b"neu".to_vec())]
+        );
+        assert_eq!(
+            library.annotations(id, 1).unwrap(),
+            [(key(Layer::Blue, 0), b"blau".to_vec())]
+        );
+        assert!(library.annotations(id, 2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_song_removes_only_its_annotations() {
+        let folder = Folder::new("delete-annotations");
+        let mut library = with_songs(&folder, &["A", "B"]);
+        let songs = library.songs().unwrap();
+        let mark = [change(Layer::Red, 0, Some(b"x"))];
+        for song in &songs {
+            library.save_annotations(song.id, 0, &mark).unwrap();
+        }
+        library.delete_song(songs[0].id).unwrap();
+        assert!(library.annotations(songs[0].id, 0).unwrap().is_empty());
+        assert_eq!(library.annotations(songs[1].id, 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn older_libraries_are_updated() {
+        let folder = Folder::new("update");
+        let data = folder.0.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let old = Connection::open(data.join("library.db")).unwrap();
+        old.execute_batch(VERSIONS[0]).unwrap();
+        old.execute_batch(
+            "INSERT INTO songs (title, artist, pages) VALUES ('Alt', 'Band', 2);
+             INSERT INTO setlists (name) VALUES ('Probe');
+             INSERT INTO setlist_entries (setlist_id, song_id, position) VALUES (1, 1, 1);",
+        )
+        .unwrap();
+        drop(old);
+
+        // Beim zweiten Öffnen ist nichts mehr zu tun.
+        for _ in 0..2 {
+            let mut library = Library::open(&data).unwrap();
+            assert_eq!(titles(&library, 1), ["Alt"]);
+            library
+                .save_annotations(1, 0, &[change(Layer::Red, 0, Some(b"x"))])
+                .unwrap();
+            assert_eq!(library.annotations(1, 0).unwrap().len(), 1);
+        }
+
+        let newer = Connection::open(data.join("library.db")).unwrap();
+        newer.pragma_update(None, "user_version", 99).unwrap();
+        assert!(Library::open(&data).is_err());
     }
 
     #[test]

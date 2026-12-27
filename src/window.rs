@@ -11,10 +11,15 @@ use crate::library::Library;
 use crate::library_view::{LibraryView, TOUCH, Track, icon_button, show_toast};
 use crate::navigation::Navigation;
 use crate::renderer;
-use crate::score_view::{Notice, ScoreView};
+use crate::score_view::{Notice, ScoreView, Source};
+use crate::tool_bar::ToolBar;
 
 const LIBRARY: &str = "library";
 const SCORE: &str = "score";
+/// So weit muss ein Finger zum Blättern wischen.
+const SWIPE: f64 = 60.0;
+/// So weit darf er sich beim Tippen bewegen.
+const TAP: f64 = 16.0;
 
 pub struct Window {
     window: adw::ApplicationWindow,
@@ -22,6 +27,7 @@ pub struct Window {
     stack: gtk::Stack,
     bars: adw::ToolbarView,
     title: adw::WindowTitle,
+    tools: ToolBar,
     songs: gtk::CenterBox,
     previous: gtk::Button,
     next: gtk::Button,
@@ -39,6 +45,8 @@ impl Window {
         let close = icon_button("go-previous-symbolic", "Noten schließen");
         let header = adw::HeaderBar::builder().title_widget(&title).build();
         header.pack_start(&close);
+        let tools = ToolBar::new(&view);
+        header.pack_end(tools.widget());
 
         let previous = song_button("Voriger Song");
         let next = song_button("Nächster Song");
@@ -80,6 +88,7 @@ impl Window {
             stack,
             bars,
             title,
+            tools,
             songs,
             previous,
             next,
@@ -114,10 +123,23 @@ impl Window {
             this,
             move |notice| match notice {
                 Notice::PageChanged => this.update_position(),
-                Notice::RenderFailed(message) => show_toast(&this.toasts, &message),
+                Notice::UndoChanged => this.tools.set_can_undo(this.view.can_undo()),
+                Notice::Failed(message) => show_toast(&this.toasts, &message),
+            }
+        ));
+        // Sichert einen Strich, der beim Schließen noch läuft.
+        this.window.connect_close_request(glib::clone!(
+            #[weak]
+            this,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_| {
+                this.view.close();
+                glib::Propagation::Proceed
             }
         ));
         this.add_tap();
+        this.add_swipe();
         this.add_keys();
         this
     }
@@ -126,6 +148,8 @@ impl Window {
         let data = glib::user_data_dir().join(env!("CARGO_PKG_NAME"));
         match Library::open(&data) {
             Ok(library) => {
+                let library = Rc::new(RefCell::new(library));
+                self.view.set_library(library.clone());
                 let view = LibraryView::new(
                     library,
                     &self.toasts,
@@ -175,7 +199,7 @@ impl Window {
                         let title = path.file_stem().unwrap_or_default().to_string_lossy();
                         let track = Track {
                             title: title.into_owned(),
-                            path,
+                            source: Source { path, id: None },
                             pages,
                         };
                         this.play(vec![track], 0);
@@ -195,12 +219,15 @@ impl Window {
             return;
         }
         self.songs.set_visible(tracks.len() > 1);
-        let (titles, paths) = tracks
+        // Eine nur geöffnete Datei hat keinen Platz für Anmerkungen.
+        let writable = tracks.iter().all(|track| track.source.id.is_some());
+        self.tools.widget().set_visible(writable);
+        let (titles, sources) = tracks
             .into_iter()
-            .map(|track| (track.title, track.path))
+            .map(|track| (track.title, track.source))
             .unzip();
         self.titles.replace(titles);
-        self.view.open(paths, navigation);
+        self.view.open(sources, navigation);
         self.show_bars(true);
         self.stack.set_visible_child_name(SCORE);
         if !self.dev {
@@ -258,12 +285,53 @@ impl Window {
     /// Tippen auf die Noten blendet die Leisten ein und aus.
     fn add_tap(self: &Rc<Self>) {
         let tap = gtk::GestureClick::new();
+        if self.dev {
+            // Links zeichnet die Maus.
+            tap.set_button(gdk::BUTTON_SECONDARY);
+        }
         tap.connect_released(glib::clone!(
             #[weak(rename_to = this)]
             self,
-            move |_, _, _, _| this.show_bars(!this.bars.reveals_top_bars())
+            move |tap, _, _, _| {
+                // Der Stift zeichnet nur.
+                let pen = tap.current_event().and_then(|event| event.device_tool());
+                if pen.is_none() {
+                    this.show_bars(!this.bars.reveals_top_bars());
+                }
+            }
         ));
         self.view.add_controller(tap);
+    }
+
+    /// Wischen mit dem Finger blättert.
+    fn add_swipe(self: &Rc<Self>) {
+        let swipe = gtk::GestureDrag::new();
+        swipe.set_touch_only(true);
+        swipe.connect_drag_update(|swipe, x, y| {
+            if x.hypot(y) > TAP {
+                // Damit es nicht zugleich als Tippen zählt.
+                swipe.set_state(gtk::EventSequenceState::Claimed);
+            }
+        });
+        swipe.connect_drag_end(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_, x, y| if is_swipe(x, y) {
+                this.turn(x < 0.0);
+            }
+        ));
+        self.view.add_controller(swipe);
+    }
+
+    fn turn(&self, forward: bool) {
+        let turned = if forward {
+            self.view.forward()
+        } else {
+            self.view.back()
+        };
+        if turned {
+            self.show_bars(false);
+        }
     }
 
     fn add_keys(self: &Rc<Self>) {
@@ -292,14 +360,7 @@ impl Window {
                     return glib::Propagation::Proceed;
                 }
                 if held.replace(Some(key)) != Some(key) {
-                    let turned = if forward {
-                        this.view.forward()
-                    } else {
-                        this.view.back()
-                    };
-                    if turned {
-                        this.show_bars(false);
-                    }
+                    this.turn(forward);
                 }
                 glib::Propagation::Stop
             }
@@ -319,6 +380,10 @@ impl Window {
         });
         self.window.add_controller(keys);
     }
+}
+
+fn is_swipe(x: f64, y: f64) -> bool {
+    x.abs() > SWIPE && x.abs() > 2.0 * y.abs()
 }
 
 fn song_button(tooltip: &str) -> gtk::Button {

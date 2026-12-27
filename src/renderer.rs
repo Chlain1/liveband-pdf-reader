@@ -27,12 +27,16 @@ pub struct PageKey {
     pub viewport: Viewport,
 }
 
-/// Fertige Seite im Format BGRX, 4 Byte je Pixel.
+/// Fertige Seite im Format BGRA, 4 Byte je Pixel, überall deckend.
 pub struct PageImage {
     pub width: i32,
     pub height: i32,
     pub stride: usize,
     pub data: glib::Bytes,
+    /// Seitengröße in Punkt.
+    pub size: (f64, f64),
+    /// Pixel je Punkt.
+    pub scale: f64,
 }
 
 pub enum Event {
@@ -169,7 +173,9 @@ fn render(document: &poppler::Document, key: PageKey) -> Result<PageImage, Strin
     let (width, height, scale) =
         fit(page_width, page_height, key.viewport).ok_or("Ungültige Seitengröße")?;
 
-    let surface = cairo::ImageSurface::create(cairo::Format::Rgb24, width, height)
+    // Mit Deckkraft, obwohl sie überall voll ist: Ohne sie wandelt GTK die Seite
+    // bei jedem Bild um, und Schreiben kostet ein Vielfaches.
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)
         .map_err(|e| e.to_string())?;
     {
         let cr = cairo::Context::new(&surface).map_err(|e| e.to_string())?;
@@ -187,6 +193,8 @@ fn render(document: &poppler::Document, key: PageKey) -> Result<PageImage, Strin
         height,
         stride,
         data: glib::Bytes::from_owned(data),
+        size: (page_width, page_height),
+        scale,
     })
 }
 

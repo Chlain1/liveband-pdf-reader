@@ -1,9 +1,11 @@
+mod annotations;
 mod library;
 mod library_view;
 mod navigation;
 mod page_cache;
 mod renderer;
 mod score_view;
+mod tool_bar;
 mod window;
 
 use std::cell::{Cell, RefCell};
@@ -18,6 +20,13 @@ use window::Window;
 const APP_ID: &str = "io.github.chlain1.LivebandPdfReader";
 
 fn main() -> glib::ExitCode {
+    // Cairo statt Grafikkarte braucht weniger als halb so viel Arbeitsspeicher
+    // und reicht für stehende Seiten. `GSK_RENDERER=gl` schaltet zurück.
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        // SAFETY: Hier läuft noch kein zweiter Thread, der die Umgebung liest.
+        unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
+    }
+
     let app = adw::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_OPEN)
@@ -27,7 +36,7 @@ fn main() -> glib::ExitCode {
         glib::Char::from(0),
         glib::OptionFlags::NONE,
         glib::OptionArg::None,
-        "Entwicklungsmodus: Fenster statt Vollbild, Zeiten auf der Konsole",
+        "Entwicklungsmodus: Fenster statt Vollbild, Maus statt Stift, Zeiten auf der Konsole",
         None,
     );
 
