@@ -120,3 +120,9 @@ benutzt dieselbe Bibliothek wie die installierte App.
 - `cargo run --release --example stifttest` zeigt, was GTK von Stift und Fingern
   meldet
 - `./check.sh` sammelt Systemdaten des Tablets, ohne etwas zu ändern
+
+## Lizenz
+
+[MIT](LICENSE): Du darfst den Code frei nutzen, ändern und weitergeben, solange der
+Lizenztext dabeibleibt. Die App benutzt Poppler, das unter der GPL steht. Wer sie
+fertig gebaut weitergibt, muss deshalb auch die GPL beachten.
