@@ -1,5 +1,7 @@
 # Noten
 
+[![Tests](https://github.com/Chlain1/liveband-pdf-reader/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Chlain1/liveband-pdf-reader/actions/workflows/tests.yml)
+
 Noten-App für ein Linux-Tablet mit GNOME: PDFs verwalten, mit dem Stift
 beschriften und auf der Bühne mit den Pfeiltasten durchblättern. Alles läuft
 offline, die Original-PDFs bleiben unverändert.
@@ -120,6 +122,10 @@ tippt. Die App bleibt im Fenster und schreibt Renderzeiten auf die Konsole. Sie
 benutzt dieselbe Bibliothek wie die installierte App.
 
 - `cargo test`, `cargo clippy --all-targets` und `cargo fmt` vor jedem Commit
+- GitHub prüft dasselbe bei jedem Push und Pull Request und einmal pro Woche, in einem
+  Container mit aktuellem Arch Linux. Clippy-Warnungen gelten dort als Fehler.
+- `./.github/starttest.sh` startet den Release-Build ohne Bildschirm und prüft, ob eine
+  Seite erscheint (braucht `weston` und `librsvg`)
 - `cargo run --release --example stifttest` zeigt, was GTK von Stift und Fingern
   meldet
 - `./check.sh` sammelt Systemdaten des Tablets, ohne etwas zu ändern
