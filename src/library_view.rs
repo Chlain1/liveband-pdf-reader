@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use crate::backup;
+use crate::backup::{self, Automatic};
 use crate::library::{self, Info, Library, Place, Song, State};
 use crate::navigation::Step;
 use crate::page_order;
@@ -25,10 +25,15 @@ const CONFIRM: &str = "confirm";
 const DELETE: &str = "delete";
 const ALL: &str = "all";
 const NEW: &str = "new";
+const FOLDER: &str = "folder";
+const RETRY: &str = "retry";
 /// Kleinstes Maß für Touch-Ziele.
 pub const TOUCH: i32 = 44;
 /// Zwei Berührungen so kurz nacheinander sind ein Versehen.
 const DOUBLE_TAP: Duration = Duration::from_millis(500);
+
+/// So lange nach einem Versuch beginnt kein neues automatisches Backup.
+const PAUSE: Duration = Duration::from_secs(60 * 60);
 
 /// Ein Song, wie ihn die Notenansicht braucht.
 pub struct Track {
@@ -55,6 +60,14 @@ pub struct LibraryView {
     setlist_stack: gtk::Stack,
     song_stack: gtk::Stack,
     play: Play,
+    /// Ein automatisches Backup läuft.
+    backing_up: Cell<bool>,
+    /// Wann das letzte automatische Backup zu Ende war, auch ohne Erfolg.
+    backed_up: Cell<Option<Instant>>,
+    /// Warum es nicht ging.
+    backup_error: RefCell<Option<String>>,
+    /// Der Fehler kam beim Spielen und ist noch nicht gemeldet.
+    unreported: Cell<bool>,
 }
 
 impl LibraryView {
@@ -135,6 +148,10 @@ impl LibraryView {
             setlist_stack,
             song_stack,
             play,
+            backing_up: Cell::default(),
+            backed_up: Cell::default(),
+            backup_error: RefCell::default(),
+            unreported: Cell::default(),
         });
         add.connect_clicked(glib::clone!(
             #[weak]
@@ -151,10 +168,11 @@ impl LibraryView {
             this,
             move |_, _| this.refresh_setlists()
         ));
-        let commands: [(_, Command); 3] = [
+        let commands: [(_, Command); 4] = [
             ("Setlist aus Datei …", Self::add_shared_setlist),
             ("Backup speichern …", Self::save_backup),
             ("Backup einspielen …", Self::load_backup),
+            ("Automatisches Backup …", Self::show_automatic_backup),
         ];
         for (label, command) in commands {
             items.append(&menu_item(
@@ -1001,6 +1019,188 @@ impl LibraryView {
         );
     }
 
+    /// Zeigt, wohin die App von selbst sichert, und lässt das ändern.
+    fn show_automatic_backup(self: &Rc<Self>) {
+        let automatic = Automatic::load(self.library.borrow().data());
+        let error = self.backup_error.borrow();
+        let body = if let Some(Automatic { folder, last }) = &automatic {
+            let last = last
+                .and_then(|last| glib::DateTime::from_unix_local(last).ok())
+                .and_then(|last| last.format("%-d.%-m.%Y").ok());
+            let mut body = format!(
+                "Einmal pro Woche nach:\n{}\n\nLetztes Backup: {}",
+                folder.display(),
+                last.as_deref().unwrap_or("noch keins")
+            );
+            if self.backing_up.get() {
+                body += "\nGerade läuft eins.";
+            } else if let Some(error) = error.as_deref() {
+                body += &format!("\n\nBeim letzten Mal ging es nicht: {error}");
+            }
+            body
+        } else {
+            "Die App sichert einmal pro Woche von selbst Songs, Setlists, Anmerkungen und PDFs in einen Ordner. Die letzten drei Backups bleiben erhalten.\n\nAm besten liegt der Ordner nicht auf diesem Gerät, sondern zum Beispiel auf einem USB-Stick.".to_owned()
+        };
+        let dialog = adw::AlertDialog::builder()
+            .heading("Automatisches Backup")
+            .body(body)
+            .default_response(CANCEL)
+            .close_response(CANCEL)
+            .build();
+        if automatic.is_some() {
+            dialog.add_responses(&[
+                (CANCEL, "Schließen"),
+                (DELETE, "Ausschalten"),
+                (FOLDER, "Anderer Ordner …"),
+            ]);
+            if error.is_some() && !self.backing_up.get() {
+                dialog.add_response(RETRY, "Noch einmal versuchen");
+            }
+        } else {
+            dialog.add_responses(&[(CANCEL, "Abbrechen"), (FOLDER, "Ordner wählen …")]);
+            dialog.set_response_appearance(FOLDER, adw::ResponseAppearance::Suggested);
+        }
+        dialog.connect_response(
+            None,
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_, response| match response {
+                    FOLDER => this.choose_backup_folder(),
+                    RETRY => {
+                        this.backed_up.set(None);
+                        this.back_up_if_due();
+                    }
+                    DELETE => {
+                        let result = Automatic::turn_off(this.library.borrow().data());
+                        if this.check(result).is_some() {
+                            this.backup_error.take();
+                            this.toast("Automatisches Backup ausgeschaltet");
+                        }
+                    }
+                    _ => {}
+                }
+            ),
+        );
+        dialog.present(Some(&self.navigation));
+    }
+
+    /// Ein neuer Ordner bekommt gleich das erste Backup. So zeigt sich, ob es geht.
+    fn choose_backup_folder(self: &Rc<Self>) {
+        let dialog = gtk::FileDialog::builder()
+            .title("Ordner für Backups")
+            .accept_label("Auswählen")
+            .build();
+        let parent = self.window();
+        glib::spawn_future_local(glib::clone!(
+            #[strong(rename_to = this)]
+            self,
+            async move {
+                let chosen = dialog.select_folder_future(parent.as_ref()).await;
+                if let Some(folder) = this.chosen(chosen) {
+                    this.set_backup_folder(&folder);
+                }
+            }
+        ));
+    }
+
+    fn set_backup_folder(self: &Rc<Self>, folder: &gio::File) {
+        let stored = local_path(folder).and_then(|folder| {
+            let last = None;
+            Automatic { folder, last }.store(self.library.borrow().data())
+        });
+        if let Err(message) = stored {
+            return self.alert("Ordner nicht verwendbar", &message);
+        }
+        self.backup_error.take();
+        self.backed_up.set(None);
+        if self.all_songs().is_empty() {
+            self.toast("Gesichert wird, sobald es Songs gibt");
+        }
+        self.back_up_if_due();
+    }
+
+    /// Sichert im Hintergrund, wenn das letzte automatische Backup eine Woche her
+    /// ist. Nur aufrufen, wenn die Bibliothek zu sehen und kein Dialog offen ist.
+    pub fn back_up_if_due(self: &Rc<Self>) {
+        if self.unreported.take() {
+            self.report_backup_error();
+        }
+        let data = self.library.borrow().data().to_owned();
+        let Some(automatic) = Automatic::load(&data) else {
+            return;
+        };
+        let now = glib::DateTime::now_local().ok();
+        let Some((now, today)) =
+            now.and_then(|now| Some((now.to_unix(), now.format("%Y-%m-%d").ok()?)))
+        else {
+            return;
+        };
+        let paused = self
+            .backed_up
+            .get()
+            .is_some_and(|last| last.elapsed() < PAUSE);
+        // Eine leere Bibliothek soll keine guten Backups verdrängen.
+        if self.backing_up.get() || paused || !automatic.is_due(now) || self.all_songs().is_empty()
+        {
+            return;
+        }
+        self.backing_up.set(true);
+        glib::spawn_future_local(glib::clone!(
+            #[strong(rename_to = this)]
+            self,
+            async move {
+                let folder = automatic.folder.clone();
+                let from = data.clone();
+                let result =
+                    gio::spawn_blocking(move || backup::save_automatic(&from, &folder, &today))
+                        .await
+                        .unwrap_or_else(|_| Err("Unerwarteter Fehler".into()));
+                this.backing_up.set(false);
+                // Inzwischen kann ein anderer Ordner eingestellt sein.
+                if Automatic::load(&data).as_ref() == Some(&automatic) {
+                    this.backed_up.set(Some(Instant::now()));
+                    let last = Some(now);
+                    let result = result.and_then(|()| Automatic { last, ..automatic }.store(&data));
+                    this.finish_backup(result);
+                }
+                // Für den anderen Ordner. Beim Spielen hat das Zeit bis danach.
+                if this.navigation.is_mapped() {
+                    this.back_up_if_due();
+                }
+            }
+        ));
+    }
+
+    /// Beim Spielen stört keine Meldung. Ein Fehler erscheint erst danach.
+    fn finish_backup(self: &Rc<Self>, result: Result<(), String>) {
+        let visible = self.navigation.is_mapped();
+        let error = result.err();
+        let failed = error.is_some();
+        self.backup_error.replace(error);
+        if !visible {
+            self.unreported.set(failed);
+        } else if failed {
+            self.report_backup_error();
+        } else {
+            self.toast("Automatisches Backup gespeichert");
+        }
+    }
+
+    fn report_backup_error(self: &Rc<Self>) {
+        let toast = adw::Toast::builder()
+            .title("Automatisches Backup nicht gespeichert")
+            .button_label("Anzeigen")
+            .timeout(10)
+            .build();
+        toast.connect_button_clicked(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| this.show_automatic_backup()
+        ));
+        self.toasts.add_toast(toast);
+    }
+
     /// Arbeitet im Hintergrund und sperrt so lange die Bedienung.
     async fn wait<T: Send + 'static>(
         &self,
@@ -1008,6 +1208,10 @@ impl LibraryView {
         work: impl FnOnce() -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         let dialog = self.show_waiting(message);
+        // Beide benutzen denselben Zwischenordner.
+        while self.backing_up.get() {
+            glib::timeout_future(Duration::from_millis(100)).await;
+        }
         let result = gio::spawn_blocking(work)
             .await
             .unwrap_or_else(|_| Err("Unerwarteter Fehler".into()));

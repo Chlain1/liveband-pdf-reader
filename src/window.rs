@@ -479,19 +479,26 @@ impl Window {
     /// Macht dort weiter, wo die App zuletzt geschlossen wurde oder abgestürzt ist.
     pub fn resume(self: &Rc<Self>) {
         let state = self.state.get();
-        let Some(place) = state.place else {
-            return;
-        };
-        self.save_state(State {
-            place: None,
-            ..state
-        });
-        if let Some(library) = self.library.borrow().as_ref() {
-            library.resume(place);
+        if let Some(place) = state.place {
+            self.save_state(State {
+                place: None,
+                ..state
+            });
+            if let Some(library) = self.library.borrow().as_ref() {
+                library.resume(place);
+            }
         }
         if self.view.navigation().current().is_some() {
             self.show_bars(false);
             self.remember_after(REMEMBER_RESUMED);
+        } else {
+            self.back_up_if_due();
+        }
+    }
+
+    fn back_up_if_due(&self) {
+        if let Some(library) = self.library.borrow().as_ref() {
+            library.back_up_if_due();
         }
     }
 
@@ -622,6 +629,7 @@ impl Window {
             self.window.unfullscreen();
             self.window.maximize();
         }
+        self.back_up_if_due();
     }
 
     /// Alle Songs der Setlist. Antippen springt an den Anfang des Songs.

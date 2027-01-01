@@ -107,6 +107,11 @@ Im Menü der Bibliothek:
   `.tar`-Datei, zum Beispiel auf einen USB-Stick.
 - **Backup einspielen:** ersetzt nach einer Rückfrage die ganze Bibliothek durch
   das Backup.
+- **Automatisches Backup:** einen Ordner wählen, am besten auf einem USB-Stick oder
+  einer SD-Karte. Die App sichert dorthin gleich und dann einmal pro Woche, wenn die
+  Bibliothek zu sehen ist. Die letzten drei dieser Backups (`Noten-Autobackup …`)
+  bleiben erhalten, andere Dateien rührt sie nicht an. Ist der Ordner nicht
+  erreichbar, meldet sie das und versucht es später wieder.
 
 Die Daten liegen in `~/.local/share/liveband-pdf-reader`. Lässt sich die
 Bibliothek einmal nicht öffnen, benenne diesen Ordner um, starte die App neu und

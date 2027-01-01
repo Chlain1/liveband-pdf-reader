@@ -1,7 +1,7 @@
 //! Backup: Bibliothek, Setlists, Anmerkungen und PDFs in einer tar-Datei.
 //!
 //! Gepackt wird mit dem Programm `tar`, das bei Arch zum Grundsystem gehört. So
-//! kommt man an die PDFs auch ohne die App. Beide Funktionen dürfen im
+//! kommt man an die PDFs auch ohne die App. Speichern und Lesen dürfen im
 //! Hintergrund laufen.
 
 use std::ffi::OsString;
@@ -9,17 +9,139 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use gtk::gio::{self, prelude::FileExt};
+use gtk::glib;
+
 use crate::library::{DATABASE, Library, Song, TEMPORARY, sync_folder, text};
 
 type Result<T> = std::result::Result<T, String>;
 
+/// Einstellung zum automatischen Backup, im Datenordner. Sie gehört zum Gerät und
+/// steht deshalb nicht in der Datenbank, die ein Backup ersetzt.
+const SETTINGS: &str = "backup.ini";
+const GROUP: &str = "Backup";
+/// Sekunden zwischen zwei automatischen Backups.
+const WEEK: i64 = 7 * 24 * 60 * 60;
+/// So viele automatische Backups bleiben erhalten.
+const KEPT: usize = 3;
+/// Daran erkennt die App ihre automatischen Backups. Dahinter steht das Datum.
+const AUTOMATIC: &str = "Noten-Autobackup ";
+
+/// Automatisches Backup, wenn es eingeschaltet ist.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Automatic {
+    pub folder: PathBuf,
+    /// Zeitpunkt des letzten in diesem Ordner, in Sekunden seit 1970.
+    pub last: Option<i64>,
+}
+
+impl Automatic {
+    /// `None`, wenn es ausgeschaltet ist.
+    pub fn load(data: &Path) -> Option<Self> {
+        let file = glib::KeyFile::new();
+        file.load_from_file(data.join(SETTINGS), glib::KeyFileFlags::NONE)
+            .ok()?;
+        // Als Adresse, denn Pfade sind nicht immer gültiger Text.
+        let folder = gio::File::for_uri(&file.string(GROUP, "folder").ok()?).path()?;
+        let last = file.int64(GROUP, "last").ok();
+        Some(Self { folder, last })
+    }
+
+    pub fn store(&self, data: &Path) -> Result<()> {
+        let file = glib::KeyFile::new();
+        file.set_string(GROUP, "folder", &gio::File::for_path(&self.folder).uri());
+        if let Some(last) = self.last {
+            file.set_int64(GROUP, "last", last);
+        }
+        file.save_to_file(data.join(SETTINGS)).map_err(text)
+    }
+
+    pub fn turn_off(data: &Path) -> Result<()> {
+        match fs::remove_file(data.join(SETTINGS)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(text(error)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Auch fällig, wenn das letzte laut Uhr erst noch kommt. Dann ging sie falsch.
+    pub fn is_due(&self, now: i64) -> bool {
+        self.last
+            .is_none_or(|last| !(0..WEEK).contains(&(now - last)))
+    }
+}
+
+/// Schreibt ein automatisches Backup nach `folder` und löscht danach die ältesten.
+/// `today` ist das Datum in der Form 2027-01-31.
+pub fn save_automatic(data: &Path, folder: &Path, today: &str) -> Result<()> {
+    // Nicht anlegen: Der USB-Stick steckt dann nicht.
+    if !folder.is_dir() {
+        return Err("Der Ordner ist nicht erreichbar.".into());
+    }
+    // Reste, falls die App beim letzten Mal mittendrin beendet wurde.
+    for rest in automatic_files(folder, ".tar.part")? {
+        let _ = fs::remove_file(rest);
+    }
+    let target = folder.join(format!("{AUTOMATIC}{today}.tar"));
+    save(data, &target)?;
+    // Das neue bleibt in jedem Fall, auch wenn die Uhr falsch geht.
+    let mut older = automatic_files(folder, ".tar")?;
+    older.retain(|file| *file != target);
+    older.sort();
+    for file in older.iter().rev().skip(KEPT - 1) {
+        let _ = fs::remove_file(file);
+    }
+    Ok(())
+}
+
+/// Automatische Backups in `folder`. Alles andere dort geht die App nichts an.
+fn automatic_files(folder: &Path, ending: &str) -> Result<Vec<PathBuf>> {
+    let is_date = |text: &str| {
+        text.len() == 10
+            && text.bytes().enumerate().all(|(index, byte)| match index {
+                4 | 7 => byte == b'-',
+                _ => byte.is_ascii_digit(),
+            })
+    };
+    let files = fs::read_dir(folder).map_err(text)?.flatten();
+    Ok(files
+        .filter(|file| {
+            let name = file.file_name();
+            name.to_str()
+                .and_then(|name| name.strip_prefix(AUTOMATIC)?.strip_suffix(ending))
+                .is_some_and(is_date)
+        })
+        .map(|file| file.path())
+        .collect())
+}
+
 /// Schreibt die Bibliothek aus dem Datenordner in die Datei `target`. Ein altes
-/// Backup an dieser Stelle bleibt stehen, bis das neue fertig ist.
+/// Backup an dieser Stelle bleibt stehen, bis das neue fertig ist. Songs dürfen
+/// währenddessen dazukommen und verschwinden.
 pub fn save(data: &Path, target: &Path) -> Result<()> {
     let library = Library::open(data)?;
-    let folder = Temporary::new(data)?;
-    library.copy_database(&folder.0.join(DATABASE))?;
-    pack(&library, &library.songs()?, &folder, target)
+    let ids = || -> Result<Vec<i64>> {
+        let songs = library.songs()?;
+        Ok(songs.iter().map(|song| song.id).collect())
+    };
+    loop {
+        let before = ids()?;
+        let folder = Temporary::new(data)?;
+        library.copy_database(&folder.0.join(DATABASE))?;
+        let songs = library.songs()?;
+        // Sonst stünde in der Kopie vielleicht ein Song, dessen PDF im Backup fehlt.
+        if !songs.iter().map(|song| song.id).eq(before.iter().copied()) {
+            continue;
+        }
+        let result = pack(&library, &songs, &folder, target);
+        // Ein PDF fehlt, weil sein Song gerade gelöscht wurde: noch einmal ohne ihn.
+        if result.is_err() {
+            let now = ids()?;
+            if before.iter().any(|id| !now.contains(id)) {
+                continue;
+            }
+        }
+        return result;
+    }
 }
 
 /// Packt die Datenbank aus `folder` und die PDFs der Songs in die Datei `target`.
@@ -316,6 +438,100 @@ mod tests {
         assert!(!data(&folder).join(TEMPORARY).exists());
         assert_eq!(library.songs().unwrap().len(), 2);
         assert!(read(&data(&folder), &good).is_ok());
+    }
+
+    #[test]
+    fn automatic_backup_is_due_once_a_week() {
+        let folder = Folder::new("backup-settings");
+        let mut automatic = Automatic {
+            folder: folder.0.join("Stick: ä %20"),
+            last: None,
+        };
+        assert_eq!(Automatic::load(&folder.0), None);
+        for last in [None, Some(1_800_000_000)] {
+            automatic.last = last;
+            automatic.store(&folder.0).unwrap();
+            assert_eq!(Automatic::load(&folder.0).as_ref(), Some(&automatic));
+        }
+        let due = |later| automatic.is_due(1_800_000_000 + later);
+        assert!(!due(0) && !due(WEEK - 1) && due(WEEK));
+        // Die Uhr ging beim letzten Mal vor.
+        assert!(due(-1));
+        let last = None;
+        assert!(Automatic { last, ..automatic }.is_due(0));
+
+        for _ in 0..2 {
+            Automatic::turn_off(&folder.0).unwrap();
+            assert_eq!(Automatic::load(&folder.0), None);
+        }
+    }
+
+    #[test]
+    fn only_the_last_automatic_backups_remain() {
+        let folder = Folder::new("backup-automatic");
+        let library = filled(&folder);
+        let stick = folder.0.join("stick");
+        let save = |today: &str| save_automatic(&data(&folder), &stick, today);
+        assert!(save("2027-01-01").unwrap_err().contains("nicht erreichbar"));
+        assert!(!stick.exists());
+
+        fs::create_dir(&stick).unwrap();
+        let foreign = [
+            "Noten-Autobackup 2020-01-01 (Kopie).tar",
+            "Noten-Autobackup alt.tar",
+            "Noten-Backup 2020-01-01.tar",
+        ];
+        for name in foreign {
+            fs::write(stick.join(name), "bleibt").unwrap();
+        }
+        fs::write(stick.join("Noten-Autobackup 2026-12-25.tar.part"), "Rest").unwrap();
+        // Am selben Tag noch einmal ersetzt nur das von diesem Tag.
+        let days = [
+            "2027-01-01",
+            "2027-01-08",
+            "2027-01-15",
+            "2027-01-22",
+            "2027-01-22",
+        ];
+        for today in days {
+            save(today).unwrap();
+        }
+        let remaining = |days: [&str; 3]| {
+            let mut all: Vec<_> = foreign.map(String::from).into();
+            all.extend(days.map(|day| format!("{AUTOMATIC}{day}.tar")));
+            all.sort();
+            all
+        };
+        assert_eq!(names(&stick), remaining([days[1], days[2], days[3]]));
+        let newest = stick.join(format!("{AUTOMATIC}{}.tar", days[3]));
+        assert_eq!(read(&data(&folder), &newest).unwrap().songs, 2);
+
+        // Mit falscher Uhr bleibt das neue trotzdem, nach einem Fehler bleiben alle.
+        save("2001-01-01").unwrap();
+        let kept = remaining(["2001-01-01", days[2], days[3]]);
+        assert_eq!(names(&stick), kept);
+        fs::remove_file(library.path(&library.songs().unwrap()[0])).unwrap();
+        assert!(save("2027-01-29").is_err());
+        assert_eq!(names(&stick), kept);
+    }
+
+    #[test]
+    fn songs_may_change_during_a_backup() {
+        let folder = Folder::new("backup-busy");
+        let titles: Vec<_> = (0..40).map(|number| format!("Song {number}")).collect();
+        let titles: Vec<_> = titles.iter().map(String::as_str).collect();
+        let mut library = with_songs(&folder, &titles);
+        let (data, file) = (data(&folder), folder.0.join("backup.tar"));
+        let songs = library.songs().unwrap();
+        std::thread::scope(|scope| {
+            let saving = scope.spawn(|| (0..5).try_for_each(|_| save(&data, &file)));
+            for song in &songs[1..] {
+                library.delete_song(song.id).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            saving.join().unwrap().unwrap();
+        });
+        assert!(read(&data, &file).is_ok());
     }
 
     #[test]
