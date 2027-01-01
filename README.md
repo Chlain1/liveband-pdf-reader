@@ -35,8 +35,9 @@ Auf anderen Distributionen sollte `cargo build --release` genügen. Nötig sind 
 
 Zwischen Songs und Setlists wechselst du oben oder durch Wischen zur Seite.
 
-- **PDFs importieren:** Plus oben links. Die App legt eigene Kopien an. Ist ein
-  PDF schon in der Bibliothek, fragt sie nach.
+- **PDFs importieren:** Plus oben links. Die App legt eigene Kopien an. Sind
+  Duplikate dabei, fragt sie vorher, ob sie alle, nur die neuen oder keine PDFs
+  importieren soll.
 - **Titel und Interpret ändern oder Song löschen:** Stift neben dem Song.
 - **Tonart, Tempo und Notiz:** ebenfalls über den Stift. Die Angaben erscheinen
   oben, wenn der Song beginnt, und immer, wenn die Leisten zu sehen sind.

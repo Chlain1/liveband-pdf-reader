@@ -23,6 +23,8 @@ const SETLISTS: &str = "setlists";
 const CANCEL: &str = "cancel";
 const CONFIRM: &str = "confirm";
 const DELETE: &str = "delete";
+const ALL: &str = "all";
+const NEW: &str = "new";
 /// Kleinstes Maß für Touch-Ziele.
 pub const TOUCH: i32 = 44;
 /// Zwei Berührungen so kurz nacheinander sind ein Versehen.
@@ -374,18 +376,10 @@ impl LibraryView {
             async move {
                 let files = dialog.open_multiple_future(parent.as_ref()).await;
                 if let Some(files) = this.chosen(files) {
-                    this.start_import(files.iter::<gio::File>().flatten().collect(), false);
+                    this.import(files.iter::<gio::File>().flatten().collect())
+                        .await;
                 }
             }
-        ));
-    }
-
-    /// `again` nimmt auch PDFs, die schon in der Bibliothek sind.
-    fn start_import(self: &Rc<Self>, files: Vec<gio::File>, again: bool) {
-        glib::spawn_future_local(glib::clone!(
-            #[strong(rename_to = this)]
-            self,
-            async move { this.import(files, again).await }
         ));
     }
 
@@ -406,24 +400,31 @@ impl LibraryView {
             .ok()
     }
 
-    async fn import(self: &Rc<Self>, files: Vec<gio::File>, again: bool) {
-        // Ohne Sperre ließe sich derselbe Import gleich noch einmal starten.
-        let waiting = self.show_waiting(if files.len() == 1 {
+    async fn import(self: &Rc<Self>, files: Vec<gio::File>) {
+        let message = if files.len() == 1 {
             "PDF wird importiert …"
         } else {
             "PDFs werden importiert …"
-        });
+        };
+        // Ohne Sperre ließe sich derselbe Import gleich noch einmal starten.
+        let mut waiting = self.show_waiting(message);
+        let duplicates = self.find_duplicates(&files).await;
+        let files = if duplicates.iter().any(Option::is_some) {
+            waiting.force_close();
+            let files = self.ask_duplicates(files, &duplicates).await;
+            if files.is_empty() {
+                return;
+            }
+            waiting = self.show_waiting(message);
+            files
+        } else {
+            files
+        };
+
         let mut imported = 0;
         let mut failed = Vec::new();
-        // Schon vorhandene PDFs und die Titel ihrer Songs.
-        let (mut known, mut titles) = (Vec::new(), Vec::new());
         for file in files {
             let folder = self.library.borrow().folder().to_owned();
-            if !again && let Some(title) = self.title_of_copy(&file, folder.clone()).await {
-                known.push(file);
-                titles.push(title);
-                continue;
-            }
             let name = file.basename().unwrap_or_default();
             let prepared =
                 gio::spawn_blocking(move || library::prepare_import(&local_path(&file)?, &folder))
@@ -445,49 +446,86 @@ impl LibraryView {
         if !failed.is_empty() {
             self.alert("Nicht importiert", &shortened(&failed, "\n"));
         }
-        if !known.is_empty() {
-            self.ask_import_again(known, &titles);
-        }
     }
 
-    /// Titel des Songs, der genau dieses PDF schon hat.
-    async fn title_of_copy(&self, file: &gio::File, folder: PathBuf) -> Option<String> {
-        let path = file.path()?;
-        let ids = gio::spawn_blocking(move || library::find_copies(&path, &folder))
+    /// Nennt zu jedem PDF, das es schon gibt, den Titel des Songs.
+    async fn find_duplicates(&self, files: &[gio::File]) -> Vec<Option<String>> {
+        // Dateien ohne lokalen Pfad meldet erst der Import.
+        let paths = files.iter().map(|file| file.path().unwrap_or_default());
+        let paths: Vec<_> = paths.collect();
+        let (folder, songs) = {
+            let library = self.library.borrow();
+            let songs = library.songs().unwrap_or_default();
+            (library.folder().to_owned(), songs)
+        };
+        gio::spawn_blocking(move || library::find_duplicates(&paths, &folder, &songs))
             .await
-            .ok()?;
-        let songs = self.library.borrow().songs().ok()?;
-        let song = songs.into_iter().find(|song| ids.contains(&song.id))?;
-        Some(song.title)
+            .unwrap_or_default()
     }
 
-    fn ask_import_again(self: &Rc<Self>, files: Vec<gio::File>, titles: &[String]) {
-        let (heading, body) = if let [title] = titles {
-            let name = files[0].basename().unwrap_or_default();
-            let name = name.file_stem().unwrap_or_default().to_string_lossy();
+    /// Fragt, was mit Duplikaten geschehen soll, und gibt die PDFs zurück, die
+    /// importiert werden.
+    async fn ask_duplicates(
+        &self,
+        files: Vec<gio::File>,
+        duplicates: &[Option<String>],
+    ) -> Vec<gio::File> {
+        let titles: Vec<_> = duplicates.iter().flatten().collect();
+        let quoted: Vec<_> = titles.iter().map(|title| format!("„{title}“")).collect();
+        let list = shortened(&quoted, ", ");
+        let (all, known) = (files.len(), titles.len());
+        let some_new = known < all;
+        let (heading, body) = if some_new {
+            let are = if known == 1 {
+                "ist 1 ein Duplikat"
+            } else {
+                &format!("sind {known} Duplikate")
+            };
+            (
+                "Welche PDFs importieren?".to_owned(),
+                format!("Von {all} PDFs {are}: {list}."),
+            )
+        } else if all == 1 {
+            let name = library::title_of(&files[0].basename().unwrap_or_default());
             (
                 format!("„{name}“ noch einmal importieren?"),
-                format!("Das PDF ist schon als „{title}“ in der Bibliothek."),
+                format!("Das PDF ist schon als {list} in der Bibliothek."),
             )
         } else {
-            let titles: Vec<_> = titles.iter().map(|title| format!("„{title}“")).collect();
             (
-                format!("{} PDFs noch einmal importieren?", titles.len()),
-                format!("Schon in der Bibliothek: {}.", shortened(&titles, ", ")),
+                format!("{all} PDFs noch einmal importieren?"),
+                format!("Schon in der Bibliothek: {list}."),
             )
         };
-        let dialog = self.confirm(
-            &heading,
-            &body,
-            "Trotzdem importieren",
-            glib::clone!(
-                #[weak(rename_to = this)]
-                self,
-                move || this.start_import(files.clone(), true)
-            ),
-        );
-        // Hier geht nichts verloren.
-        dialog.set_response_appearance(DELETE, adw::ResponseAppearance::Default);
+
+        let dialog = adw::AlertDialog::builder()
+            .heading(heading)
+            .body(body)
+            .default_response(CANCEL)
+            .close_response(CANCEL)
+            .build();
+        if some_new {
+            dialog.add_responses(&[
+                (CANCEL, "Keine importieren"),
+                (ALL, "Alle importieren"),
+                (NEW, "Nur neue importieren"),
+            ]);
+            dialog.set_response_appearance(NEW, adw::ResponseAppearance::Suggested);
+            dialog.set_default_response(Some(NEW));
+        } else {
+            dialog.add_responses(&[(CANCEL, "Abbrechen"), (ALL, "Trotzdem importieren")]);
+        }
+        let response = dialog.choose_future(Some(&self.navigation)).await;
+        match response.as_str() {
+            ALL => files,
+            NEW => {
+                let files = files.into_iter().zip(duplicates);
+                files
+                    .filter_map(|(file, title)| title.is_none().then_some(file))
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     // Setlists

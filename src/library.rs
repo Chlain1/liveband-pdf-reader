@@ -708,6 +708,34 @@ pub fn find_copies(source: &Path, folder: &Path) -> Vec<i64> {
     copies.collect()
 }
 
+/// Sucht Duplikate unter PDFs, die importiert werden sollen. Nennt zu jedem den Titel
+/// des Songs, der es schon hat, oder den Namen eines gleichen PDFs weiter vorn in
+/// `sources`. Darf im Hintergrund laufen.
+pub fn find_duplicates(sources: &[PathBuf], folder: &Path, songs: &[Song]) -> Vec<Option<String>> {
+    let title = |(index, source): (usize, &PathBuf)| {
+        let ids = find_copies(source, folder);
+        if let Some(song) = songs.iter().find(|song| ids.contains(&song.id)) {
+            return Some(song.title.clone());
+        }
+        let length = fs::metadata(source).ok()?.len();
+        let same = |other: &&PathBuf| {
+            fs::metadata(other).is_ok_and(|other| other.len() == length)
+                && same_content(source, other).unwrap_or(false)
+        };
+        sources[..index]
+            .iter()
+            .find(same)
+            .map(|other| title_of(other))
+    };
+    sources.iter().enumerate().map(title).collect()
+}
+
+/// Titel, den ein Song nach dem Import bekommt: der Dateiname ohne Endung.
+pub fn title_of(source: &Path) -> String {
+    let name = source.file_stem().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
 /// Vergleicht stückweise, denn Scans können groß sein.
 fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
     let mut a = BufReader::new(fs::File::open(a)?);
@@ -756,11 +784,7 @@ pub fn prepare_import(source: &Path, folder: &Path) -> Result<Import> {
         return Err("Die Datei ist kein PDF".into());
     }
     let pages = renderer::page_count(source)?;
-    let title = source
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+    let title = title_of(source);
     let copy = folder.join(format!(
         "import-{}-{}.tmp",
         std::process::id(),
@@ -958,6 +982,43 @@ pub mod tests {
         assert_eq!(find_copies(&source, library.folder()), [0_i64; 0]);
         fs::remove_file(&source).unwrap();
         assert_eq!(find_copies(&source, library.folder()), [0_i64; 0]);
+    }
+
+    #[test]
+    fn finds_duplicates_in_library_and_selection() {
+        let folder = Folder::new("duplicates");
+        let mut library = with_songs(&folder, &[]);
+        let source = |name: &str, content: &str| {
+            let path = folder.0.join(name);
+            fs::write(&path, content).unwrap();
+            path
+        };
+        let first = source("Alt.pdf", "%PDF-alt");
+        let copy = library.folder().join("import.tmp");
+        fs::copy(&first, &copy).unwrap();
+        let title = "Mein Song".to_owned();
+        library
+            .add(Import {
+                copy,
+                title,
+                pages: 1,
+            })
+            .unwrap();
+
+        let sources = [
+            source("Neu.pdf", "%PDF-neu"),
+            first,
+            source("Auch neu.pdf", "%PDF-neu"),
+            source("Anders.pdf", "%PDF-xyz"),
+            folder.0.join("fehlt.pdf"),
+            PathBuf::new(),
+        ];
+        let found = find_duplicates(&sources, library.folder(), &library.songs().unwrap());
+        let found: Vec<_> = found.iter().map(Option::as_deref).collect();
+        assert_eq!(
+            found,
+            [None, Some("Mein Song"), Some("Neu"), None, None, None]
+        );
     }
 
     #[test]
